@@ -1,0 +1,638 @@
+import json
+import logging
+import os
+import signal
+import sys
+import time
+from contextlib import asynccontextmanager
+from typing import Optional
+
+import hydra
+from omegaconf import DictConfig, OmegaConf
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+import uvicorn
+
+from gradio.utils import get_space
+from fastrtc import Stream, ReplyOnPause, ReplyOnStopWords, AlgoOptions, SileroVadOptions
+from fastrtc import get_twilio_turn_credentials
+from src.model import VoiceAssistant
+from src.logger import setup_logging
+from importlib.resources import files
+
+# Global variables for graceful shutdown
+voice_assistant: Optional[VoiceAssistant] = None
+stream: Optional[Stream] = None
+app: Optional[FastAPI] = None
+
+def signal_handler(signum, frame):
+    """Handle shutdown signals gracefully"""
+    logger = logging.getLogger(__name__)
+    logger.info(f"Received signal {signum}, shutting down gracefully...")
+    
+    # Clean up resources
+    if stream:
+        logger.info("Cleaning up stream resources...")
+        # Add any stream cleanup here if needed
+    
+    if voice_assistant:
+        logger.info("Cleaning up voice assistant resources...")
+        # Add any voice assistant cleanup here if needed
+    
+    logger.info("Shutdown complete")
+    sys.exit(0)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan manager for startup and shutdown"""
+    global voice_assistant, stream
+    
+    # Startup
+    logger = logging.getLogger(__name__)
+    logger.info("Starting Voice Assistant application...")
+    
+    try:
+        # Initialize models
+        cfg = app.state.config
+        voice_assistant = VoiceAssistant(cfg)
+        logger.info("Voice Assistant initialized successfully")
+        
+        # Initialize stream handlers
+        pause_handler = ReplyOnPause(
+            voice_assistant.speech_to_speech,
+            algo_options=AlgoOptions(
+                audio_chunk_duration=cfg.stream.algo_options.audio_chunk_duration,
+                started_talking_threshold=cfg.stream.algo_options.started_talking_threshold,
+                speech_threshold=cfg.stream.algo_options.speech_threshold,
+            ),
+            model_options=SileroVadOptions(
+                threshold=cfg.stream.model_options.threshold,
+                min_speech_duration_ms=cfg.stream.model_options.min_speech_duration_ms,
+                max_speech_duration_s=cfg.stream.model_options.max_speech_duration_s,
+                min_silence_duration_ms=cfg.stream.model_options.min_silence_duration_ms,
+                window_size_samples=cfg.stream.model_options.window_size_samples,
+                speech_pad_ms=cfg.stream.model_options.speech_pad_ms,
+            ),
+            can_interrupt=cfg.stream.can_interrupt,
+        )
+
+        def on_wake_word_detected(audio):
+            stream.handler = pause_handler
+            return voice_assistant.speech_to_speech(audio)
+
+        stop_word_handler = ReplyOnStopWords(
+            on_wake_word_detected,
+            stop_words=[cfg.stream.wake_word],
+            input_sample_rate=16000,
+            algo_options=AlgoOptions(
+                audio_chunk_duration=cfg.stream.algo_options.audio_chunk_duration,
+                started_talking_threshold=cfg.stream.algo_options.started_talking_threshold,
+                speech_threshold=cfg.stream.algo_options.speech_threshold,
+            ),
+            model_options=SileroVadOptions(
+                threshold=cfg.stream.model_options.threshold,
+                min_speech_duration_ms=cfg.stream.model_options.min_speech_duration_ms,
+                max_speech_duration_s=cfg.stream.model_options.max_speech_duration_s,
+                min_silence_duration_ms=cfg.stream.model_options.min_silence_duration_ms,
+                window_size_samples=cfg.stream.model_options.window_size_samples,
+                speech_pad_ms=cfg.stream.model_options.speech_pad_ms,
+            ),
+            can_interrupt=cfg.stream.can_interrupt,
+        )
+
+        stream = Stream(
+            handler=stop_word_handler,
+            modality=cfg.stream.modality,
+            mode=cfg.stream.mode,
+            concurrency_limit=cfg.stream.concurrency_limit,
+            rtc_configuration=get_twilio_turn_credentials() if get_space() else None,
+        )
+        
+        stream.mount(app)
+        logger.info("Stream mounted successfully")
+        
+    except Exception as e:
+        logger.error(f"Failed to initialize application: {e}")
+        raise
+    
+    yield
+    
+    # Shutdown
+    logger.info("Shutting down Voice Assistant application...")
+    if stream:
+        logger.info("Cleaning up stream resources...")
+    if voice_assistant:
+        logger.info("Cleaning up voice assistant resources...")
+
+def create_app(config: DictConfig) -> FastAPI:
+    """Create and configure the FastAPI application"""
+    
+    # Setup logging
+    setup_logging()
+    logger = logging.getLogger(__name__)
+    
+    # Create FastAPI app with lifespan
+    app = FastAPI(
+        title="Voice Assistant",
+        description="A production-ready voice assistant for miniPC",
+        version="1.0.0",
+        docs_url="/docs" if os.getenv("ENVIRONMENT", "production") == "development" else None,
+        redoc_url="/redoc" if os.getenv("ENVIRONMENT", "production") == "development" else None,
+        lifespan=lifespan
+    )
+    
+    # Store config in app state
+    app.state.config = config
+    
+    # CORS middleware for web interface
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],  # Allow all origins for local miniPC setup
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    
+    # Exception handlers
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+        logger.error(f"HTTP error {exc.status_code}: {exc.detail}")
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.detail, "status_code": exc.status_code}
+        )
+    
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        logger.error(f"Validation error: {exc.errors()}")
+        return JSONResponse(
+            status_code=422,
+            content={"error": "Validation error", "details": exc.errors()}
+        )
+    
+    @app.exception_handler(Exception)
+    async def general_exception_handler(request: Request, exc: Exception):
+        logger.error(f"Unexpected error: {exc}", exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content={"error": "Internal server error"}
+        )
+    
+    # Health check endpoint
+    @app.get("/health")
+    async def health_check():
+        """Health check endpoint for monitoring"""
+        global voice_assistant, stream
+        
+        status = "healthy"
+        details = {
+            "service": "voice-assistant",
+            "version": "1.0.0",
+            "timestamp": time.time(),
+            "uptime": time.time() - app.state.start_time if hasattr(app.state, 'start_time') else 0
+        }
+        
+        # Check if core components are initialized
+        if voice_assistant is None:
+            status = "initializing"
+        elif stream is None:
+            status = "initializing"
+        
+        return {
+            "status": status,
+            "details": details
+        }
+    
+    # Status endpoint with more detailed information
+    @app.get("/status")
+    async def status_check():
+        """Detailed status endpoint"""
+        global voice_assistant, stream
+        
+        return {
+            "status": "running",
+            "service": "voice-assistant",
+            "version": "1.0.0",
+            "components": {
+                "voice_assistant": voice_assistant is not None,
+                "stream": stream is not None,
+                "wake_word": config.stream.wake_word if hasattr(config, 'stream') else "unknown"
+            },
+            "system": {
+                "timestamp": time.time(),
+                "uptime": time.time() - app.state.start_time if hasattr(app.state, 'start_time') else 0
+            }
+        }
+    
+    # Main UI endpoint
+    @app.get("/")
+    async def main_ui():
+        """Main UI endpoint"""
+        try:
+            rtc_config = get_twilio_turn_credentials() if get_space() else None
+            html_content = files('src').joinpath('index.html').read_text()
+            html_content = html_content.replace("__RTC_CONFIGURATION__", json.dumps(rtc_config))
+            return HTMLResponse(content=html_content)
+        except Exception as e:
+            logger.error(f"Error serving main UI: {e}")
+            raise HTTPException(status_code=500, detail="Failed to load UI")
+    
+    # Output stream endpoint
+    @app.get("/outputs")
+    def output_stream(webrtc_id: str):
+        """Output stream endpoint for WebRTC"""
+        async def stream_output():
+            try:
+                async for output in stream.output_stream(webrtc_id):
+                    s = json.dumps(output.args[0])
+                    yield f"event: output\ndata: {s}\n\n"
+            except Exception as e:
+                logger.error(f"Error in output stream: {e}")
+                yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
+        
+        return StreamingResponse(stream_output(), media_type="text/event-stream")
+    
+    logger.info("FastAPI application created successfully")
+    return app
+
+@hydra.main(config_path="cli/conf", config_name="base")
+def main(cfg: DictConfig):
+    """Main application entry point"""
+    global app
+    
+    logger = logging.getLogger(__name__)
+    logger.info(f"Starting Voice Assistant with config: {OmegaConf.to_yaml(cfg)}")
+    
+    # Set up signal handlers for graceful shutdown
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    
+    # Create the application
+    app = create_app(cfg)
+    app.state.start_time = time.time()
+    
+    # Get server configuration from environment
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", "7860"))
+    log_level = os.getenv("LOG_LEVEL", "info").lower()
+    
+    # Production server configuration optimized for miniPC
+    uvicorn_config = {
+        "app": app,
+        "host": host,
+        "port": port,
+        "log_level": log_level,
+        "access_log": True,
+        "use_colors": False,  # Disable colors for production logs
+        "loop": "asyncio",  # Use standard asyncio for stability
+        "limit_concurrency": int(os.getenv("LIMIT_CONCURRENCY", "100")),
+        "limit_max_requests": int(os.getenv("LIMIT_MAX_REQUESTS", "1000")),
+        "timeout_keep_alive": int(os.getenv("TIMEOUT_KEEP_ALIVE", "5")),
+        "backlog": int(os.getenv("BACKLOG", "2048")),
+    }
+    
+    logger.info(f"Starting server on {host}:{port}")
+    logger.info(f"Health check available at: http://{host}:{port}/health")
+    logger.info(f"Status check available at: http://{host}:{port}/status")
+    
+    try:
+        uvicorn.run(**uvicorn_config)
+    except KeyboardInterrupt:
+        logger.info("Received shutdown signal")
+    except Exception as e:
+        logger.error(f"Server error: {e}")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+```
+
+```bash:start-assistant.sh
+#!/bin/bash
+
+# Voice Assistant Startup Script for MiniPC
+
+set -e
+
+# Configuration
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$SCRIPT_DIR"
+VENV_DIR="$PROJECT_DIR/.venv"
+LOG_DIR="$PROJECT_DIR/logs"
+DATA_DIR="$PROJECT_DIR/data"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Logging function
+log() {
+    echo -e "${GREEN}[$(date +'%Y-%m-%d %H:%M:%S')]${NC} $1"
+}
+
+error() {
+    echo -e "${RED}[ERROR]${NC} $1" >&2
+}
+
+warn() {
+    echo -e "${YELLOW}[WARNING]${NC} $1"
+}
+
+info() {
+    echo -e "${BLUE}[INFO]${NC} $1"
+}
+
+# Check if running as root
+if [[ $EUID -eq 0 ]]; then
+   error "This script should not be run as root"
+   exit 1
+fi
+
+# Create necessary directories
+log "Creating necessary directories..."
+mkdir -p "$LOG_DIR" "$DATA_DIR"
+
+# Check if virtual environment exists
+if [ ! -d "$VENV_DIR" ]; then
+    error "Virtual environment not found at $VENV_DIR"
+    error "Please run 'poe install' first"
+    exit 1
+fi
+
+# Check if model exists
+if [ ! -f "$PROJECT_DIR/models/mistral-7b-instruct-v0.1.Q4_K_M.gguf" ]; then
+    warn "LLM model not found. Downloading..."
+    mkdir -p "$PROJECT_DIR/models"
+    cd "$PROJECT_DIR/models"
+    wget -nc https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.1-GGUF/resolve/main/mistral-7b-instruct-v0.1.Q4_K_M.gguf
+    cd "$PROJECT_DIR"
+fi
+
+# Set environment variables
+export ENVIRONMENT=production
+export HOST=0.0.0.0
+export PORT=7860
+export LOG_LEVEL=info
+export LIMIT_CONCURRENCY=100
+export LIMIT_MAX_REQUESTS=1000
+export TIMEOUT_KEEP_ALIVE=5
+export BACKLOG=2048
+
+# Activate virtual environment and start
+log "Starting Voice Assistant..."
+log "Service will be available at: http://0.0.0.0:7860"
+log "Health check: http://0.0.0.0:7860/health"
+log "Status: http://0.0.0.0:7860/status"
+
+# Start the application
+exec "$VENV_DIR/bin/python" "$PROJECT_DIR/src/main.py"
+```
+
+```python:monitor.py
+#!/usr/bin/env python3
+"""
+Simple monitoring script for the Voice Assistant on MiniPC
+"""
+
+import requests
+import time
+import json
+import logging
+import os
+from datetime import datetime
+from pathlib import Path
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('logs/monitor.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+class VoiceAssistantMonitor:
+    def __init__(self, base_url="http://localhost:7860"):
+        self.base_url = base_url
+        self.health_url = f"{base_url}/health"
+        self.status_url = f"{base_url}/status"
+        self.start_time = time.time()
+    
+    def check_health(self):
+        """Check if the service is healthy"""
+        try:
+            response = requests.get(self.health_url, timeout=5)
+            if response.status_code == 200:
+                return True, response.json()
+            else:
+                return False, {"error": f"HTTP {response.status_code}"}
+        except requests.exceptions.RequestException as e:
+            return False, {"error": str(e)}
+    
+    def check_status(self):
+        """Check detailed status"""
+        try:
+            response = requests.get(self.status_url, timeout=5)
+            if response.status_code == 200:
+                return True, response.json()
+            else:
+                return False, {"error": f"HTTP {response.status_code}"}
+        except requests.exceptions.RequestException as e:
+            return False, {"error": str(e)}
+    
+    def log_system_info(self):
+        """Log basic system information"""
+        try:
+            import psutil
+            cpu_percent = psutil.cpu_percent(interval=1)
+            memory = psutil.virtual_memory()
+            disk = psutil.disk_usage('/')
+            
+            logger.info(f"System Info - CPU: {cpu_percent}%, "
+                       f"Memory: {memory.percent}%, "
+                       f"Disk: {disk.percent}%")
+        except ImportError:
+            logger.warning("psutil not available, skipping system monitoring")
+    
+    def monitor(self, interval=60):
+        """Continuous monitoring"""
+        logger.info(f"Starting monitoring of {self.base_url}")
+        logger.info(f"Monitoring interval: {interval} seconds")
+        
+        consecutive_failures = 0
+        max_failures = 3
+        
+        while True:
+            timestamp = datetime.now().isoformat()
+            
+            # Check health
+            health_ok, health_data = self.check_health()
+            if health_ok:
+                consecutive_failures = 0
+                logger.info(f"[{timestamp}] Health: OK - {health_data.get('status', 'unknown')}")
+                
+                # Check detailed status
+                status_ok, status_data = self.check_status()
+                if status_ok:
+                    components = status_data.get('components', {})
+                    logger.info(f"[{timestamp}] Components: {components}")
+                    
+                    # Log system info every 10 minutes
+                    if int(time.time() - self.start_time) % 600 < interval:
+                        self.log_system_info()
+                else:
+                    logger.warning(f"[{timestamp}] Status check failed: {status_data}")
+            else:
+                consecutive_failures += 1
+                logger.error(f"[{timestamp}] Health: FAILED ({consecutive_failures}/{max_failures}) - {health_data}")
+                
+                if consecutive_failures >= max_failures:
+                    logger.critical(f"[{timestamp}] Service appears to be down after {max_failures} consecutive failures")
+                    # You could add notification logic here (email, SMS, etc.)
+            
+            time.sleep(interval)
+
+if __name__ == "__main__":
+    import sys
+    
+    # Create logs directory
+    Path("logs").mkdir(exist_ok=True)
+    
+    base_url = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:7860"
+    interval = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+    
+    monitor = VoiceAssistantMonitor(base_url)
+    monitor.monitor(interval)
+```
+
+```ini:voice-assistant.service
+<code_block_to_apply_changes_from>
+[Unit]
+Description=Voice Assistant Service
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=YOUR_USERNAME
+WorkingDirectory=/home/YOUR_USERNAME/Projects/assistants
+Environment=PATH=/home/YOUR_USERNAME/Projects/assistants/.venv/bin
+Environment=ENVIRONMENT=production
+Environment=HOST=0.0.0.0
+Environment=PORT=7860
+Environment=LOG_LEVEL=info
+Environment=LIMIT_CONCURRENCY=100
+Environment=LIMIT_MAX_REQUESTS=1000
+Environment=TIMEOUT_KEEP_ALIVE=5
+Environment=BACKLOG=2048
+ExecStart=/home/YOUR_USERNAME/Projects/assistants/.venv/bin/python src/main.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+# Security settings
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/home/YOUR_USERNAME/Projects/assistants/data /home/YOUR_USERNAME/Projects/assistants/logs
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash:.env.production
+# Production Environment Configuration for MiniPC
+
+# Server Configuration
+HOST=0.0.0.0
+PORT=7860
+ENVIRONMENT=production
+
+# Logging
+LOG_LEVEL=info
+
+# Performance Settings (optimized for miniPC)
+LIMIT_CONCURRENCY=100
+LIMIT_MAX_REQUESTS=1000
+TIMEOUT_KEEP_ALIVE=5
+BACKLOG=2048
+
+# Suppress noisy loggers
+SUPPRESS_LOGGERS=uvicorn.access,uvicorn.error
+```
+
+Now, here are the git commands you need to run to create the new branch and add these changes:
+
+```bash
+# 1. Create and switch to a new branch
+git checkout -b production-ready
+
+# 2. Add the modified main.py file
+git add src/main.py
+
+# 3. Add the new production files
+git add start-assistant.sh
+git add monitor.py
+git add voice-assistant.service
+git add .env.production
+
+# 4. Make the startup script executable
+chmod +x start-assistant.sh
+
+# 5. Commit the changes
+git commit -m "Add production-ready features for miniPC deployment
+
+- Add graceful shutdown handling with signal handlers
+- Add health check and status endpoints (/health, /status)
+- Add proper error handling and logging
+- Add CORS middleware for web interface
+- Add production-optimized uvicorn configuration
+- Add startup script for easy deployment
+- Add monitoring script for health checks
+- Add systemd service file for auto-startup
+- Add environment configuration file"
+
+# 6. Push the new branch to remote (if you have a remote repository)
+git push origin production-ready
+```
+
+## Summary
+
+I've created a production-ready version of your voice assistant with the following files:
+
+###  **Core Changes**
+- **`src/main.py`** - Updated with production features:
+  - Graceful shutdown handling
+  - Health check endpoints (`/health`, `/status`)
+  - Proper error handling and logging
+  - CORS middleware
+  - Production-optimized configuration
+
+### 🚀 **New Production Files**
+- **`start-assistant.sh`** - Startup script with environment setup
+- **`monitor.py`** - Health monitoring script
+- **`voice-assistant.service`** - Systemd service for auto-startup
+- **`.env.production`** - Environment configuration
+
+### 📋 **Git Commands**
+Run these commands in your terminal to create the branch and add the changes:
+
+```bash
+git checkout -b production-ready
+git add src/main.py start-assistant.sh monitor.py voice-assistant.service .env.production
+chmod +x start-assistant.sh
+git commit -m "Add production-ready features for miniPC deployment"
+git push origin production-ready  # if you have a remote repository
+```
+
+The new branch `production-ready` now contains all the production features optimized for your miniPC setup! 

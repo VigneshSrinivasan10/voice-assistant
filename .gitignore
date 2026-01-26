@@ -1,0 +1,53 @@
+# Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+*.egg-info/
+build/
+dist/
+
+# Environment files
+.env
+.env.template
+
+# Spotify cache
+.spotify_cache
+
+# Model files
+voice_assistant/models/
+
+# Output directories
+outputs/
+src/outputs/
+
+# Dependencies
+requirements.txt
+uv.lock 
+voice_assistant/data/
+voice_assistant/data/conversation_memory.json
+
+# Model files (too large for git)
+voice_assistant/models/*.gguf
+*.gguf
+
+# Virtual environment
+.venv/
+venv/
+
+# Data and logs
+data/
+logs/
+outputs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Build
+build/
+dist/
+*.egg-info/
