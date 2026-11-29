@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+
+function processor() {
+    let Worklet;
+    const messages = [];
+    const context = {AudioWorkletProcessor: class { port = {postMessage: (message) => messages.push(message)}; },
+        registerProcessor: (_, cls) => { Worklet = cls; }};
+    vm.runInNewContext(readFileSync(new URL("../voice_assistant/static/wake-audio.js", import.meta.url), "utf8"), context);
+    const node = new Worklet();
+    const mode = (name) => node.port.onmessage({data: {mode: name}});
+    const feed = (value, length = 128) => {
+        const output = new Float32Array(length);
+        node.process([[new Float32Array(length).fill(value)]], [[output]]);
+        return output;
+    };
+    return {messages, mode, feed, node};
+}
+
+test("standby emits only 20 ms of local PCM at a time and has silent outbound audio", () => {
+    const {mode, feed, messages} = processor();
+    mode("arm");
+    for (let i = 0; i < 10; i++) assert.ok(feed(.5).every(x => x === 0));
+    assert.equal(messages.length, 4);
+    assert.ok(messages.every(m => m.byteLength === 640 && new Int16Array(m).every(v => v === 16384)));
+});
+
+test("replay starts after the match and preserves the first request during connection", () => {
+    const {mode, feed, messages} = processor();
+    mode("arm");
+    feed(.75, 640);
+    mode("hold");
+    assert.ok(feed(.25, 640).every(x => x === 0));
+    mode("play");
+    assert.ok(feed(.5, 640).every(x => x === .25));
+    assert.ok(feed(0, 640).every(x => x === .5));
+    for (let i = 0; i < 50; i++) feed(0);
+    assert.ok(feed(.4).every(x => Math.abs(x - .4) < 1e-6));
+    mode("off");
+    assert.ok(feed(.5).every(x => x === 0));
+    assert.equal(messages.length, 2);
+});
+
+test("the microphone stays closed on an unsolicited play or an overlong handshake", () => {
+    const {mode, feed, messages} = processor();
+    mode("arm"); mode("play");
+    assert.ok(feed(.9, 320).every(x => x === 0));
+    mode("hold");
+    for (let i = 0; i < 760; i++) feed(.3,320);
+    assert.ok(messages.includes("overflow"));
+    mode("play");
+    assert.ok(feed(.5).every(x => x === 0));
+});

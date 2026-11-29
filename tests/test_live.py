@@ -1,0 +1,190 @@
+"""Exercise the public voice and tool endpoints without spending API credits."""
+
+import asyncio
+import json
+from unittest.mock import Mock
+
+import anyio
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+
+from voice_assistant.features.spotify import SpotifyService
+from voice_assistant.main import LIVE_URL, app
+
+ORIGIN = "http://127.0.0.1:7860"
+SDP = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+OFFER = {"Origin": ORIGIN, "Content-Type": "application/sdp"}
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+async def client(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-private-key")
+    monkeypatch.delenv("SPOTIFY_CLIENT_ID", raising=False)
+    async with app.router.lifespan_context(app):
+        def create(request):
+            assert str(request.url) == LIVE_URL
+            assert request.headers["authorization"] == "Bearer test-private-key"
+            body = json.loads(request.content)
+            assert body["transport"] == {"type": "webrtc", "sdp": SDP}
+            assert "test-private-key" not in str(body)
+            assert body["session"]["delegation"]["type"] == "responses"
+            assert body["session"]["idle_timeout_s"] == 5
+            assert "spotify_play" in [t.get("name") for t in body["session"]["delegation"]["responses"]["tools"]]
+            return httpx.Response(201, json={"session": {"id": "live_test"}, "transport": {"sdp": SDP}})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(create)) as upstream:
+            app.state.http = upstream
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as browser:
+                yield browser
+
+
+def verified_offer():
+    return {**OFFER, "X-Wake-Token": app.state.wake_grants.issue(ORIGIN)}
+
+
+async def start(client):
+    response = await client.post("/api/session", content=SDP, headers=verified_offer())
+    assert response.status_code == 201
+    assert response.json()["sdp"] == SDP
+    assert response.json()["idle_timeout_s"] == 5
+    assert "test-private-key" not in response.text
+    return {"Origin": ORIGIN, "X-Voice-Session": response.json()["session_key"]}
+
+
+async def test_config_and_session(client, monkeypatch):
+    monkeypatch.setenv("OPENAI_LIVE_VOICE", "cedar")
+    status = (await client.get("/status")).json()
+    assert status["voice"] == "cedar" and status["configured"]
+    assert "test-private-key" not in str(status)
+    headers = await start(client)
+    call = {"name": "local_time", "arguments": "{}", "call_id": "a"}
+    assert (await client.post("/api/tool", headers=headers, json=call)).json()["output"]
+    assert (await client.delete("/api/session", headers=headers)).status_code == 204
+    assert (await client.post("/api/tool", headers=headers, json=call)).status_code == 403
+
+
+async def test_session_guards(client, monkeypatch):
+    wrong = {**OFFER, "Origin": "https://unrelated.example"}
+    assert (await client.post("/api/session", content=SDP, headers=wrong)).status_code == 403
+    assert (await client.post("/api/session", content=b"bad", headers=OFFER)).status_code == 400
+    assert (await client.post("/api/session", content=b"x" * 65537, headers=OFFER)).status_code == 413
+    assert (await client.post("/api/session", json={}, headers={"Origin": ORIGIN})).status_code == 415
+    monkeypatch.delenv("OPENAI_API_KEY")
+    assert (await client.post("/api/session", content=SDP, headers=verified_offer())).status_code == 503
+
+
+@pytest.mark.parametrize("status,word", [(401, "key"), (403, "permission"), (429, "credits"), (500, "OpenAI")])
+async def test_provider_errors_are_actionable_and_redacted(client, status, word):
+    response = httpx.Response(status, json={"error": {"message": "sensitive provider text"}})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: response)) as upstream:
+        app.state.http = upstream
+        result = await client.post("/api/session", content=SDP, headers=verified_offer())
+    assert result.status_code == 502
+    assert word in result.text and "sensitive provider text" not in result.text
+
+
+async def test_duplicate_or_invalid_music_calls(client):
+    player = app.state.spotify = Mock(spec=SpotifyService)
+    player.has_authorization.return_value = True
+    player.play_track.return_value = "Playing the requested track."
+    headers = await start(client)
+    call = {"name": "spotify_play", "call_id": "repeat", "arguments": json.dumps({
+        "kind": "track", "query": "Here Comes the Sun by The Beatles",
+    })}
+    results = await asyncio.gather(*(client.post("/api/tool", json=call, headers=headers) for _ in range(2)))
+    assert [r.json()["output"] for r in results] == [player.play_track.return_value] * 2
+    player.play_track.assert_called_once_with("Here Comes the Sun by The Beatles")
+    conflict = await client.post("/api/tool", headers=headers, json={**call, "arguments": "{}"})
+    assert conflict.status_code == 409
+    invalid = await client.post("/api/tool", headers=headers, json={**call, "call_id": "bad", "arguments": "{}"})
+    assert "invalid" in invalid.json()["output"]
+    player.play_track.assert_called_once()
+
+
+async def test_unlinked_spotify_allows_conversation(client):
+    headers = await start(client)
+    call = {"name": "spotify_playback", "call_id": "pause", "arguments": '{"action":"pause"}'}
+    result = await client.post("/api/tool", json=call, headers=headers)
+    assert "Connect Spotify" in result.json()["output"]
+    assert (await client.post("/api/tool", json=call, headers={"Origin": ORIGIN})).status_code == 403
+
+
+async def test_spotify_oauth_return(client):
+    player = app.state.spotify = Mock(spec=SpotifyService)
+    player.redirect_uri = ORIGIN + "/callback"
+    player.oauth = Mock()
+    player.oauth.get_authorize_url.side_effect = lambda state: "https://accounts.spotify.com/authorize?state=" + state
+    player.has_authorization.return_value = True
+    start_login = await client.get("/spotify/connect")
+    state = parse_qs(urlsplit(start_login.headers["location"]).query)["state"][0]
+    assert "HttpOnly" in start_login.headers["set-cookie"]
+    bad = await client.get("/callback", params={"code": "test-code", "state": "incorrect"})
+    assert bad.status_code == 400
+    player.oauth.get_access_token.assert_not_called()
+    callback = await client.get("/callback", params={"code": "test-code", "state": state})
+    assert callback.headers["location"] == "/?spotify=connected"
+    player.oauth.get_access_token.assert_called_once_with("test-code", as_dict=False, check_cache=False)
+    replay = await client.get("/callback", params={"code": "test-code", "state": state})
+    assert replay.status_code == 400
+
+
+async def test_uncertain_playback_is_not_repeated(client):
+    from requests import Timeout
+
+    player = app.state.spotify = Mock(spec=SpotifyService)
+    player.has_authorization.return_value = True
+    player.next_track.side_effect = Timeout()
+    headers = await start(client)
+    call = {"call_id": "skip", "name": "spotify_playback", "arguments": '{"action":"next"}'}
+    for _ in range(2):
+        result = await client.post("/api/tool", headers=headers, json=call)
+        assert "did not confirm" in result.json()["output"]
+    player.next_track.assert_called_once_with()
+
+
+async def test_closing_stops_queued_actions(client):
+    player = app.state.spotify = Mock(spec=SpotifyService)
+    player.has_authorization.return_value = True
+    headers = await start(client)
+    conversation = app.state.conversations[headers["X-Voice-Session"]]
+    call = {"call_id": "pending", "name": "spotify_playback", "arguments": '{"action":"next"}'}
+    async with conversation.lock:
+        pending = asyncio.create_task(client.post("/api/tool", headers=headers, json=call))
+        with anyio.fail_after(2):
+            while "pending" not in conversation.calls:
+                await asyncio.sleep(0)
+        assert (await client.delete("/api/session", headers=headers)).status_code == 204
+    result = await pending
+    assert "ended before" in result.json()["output"]
+    player.next_track.assert_not_called()
+
+
+async def test_live_requires_fresh_local_detection(client):
+    observed = []
+    async def provider(request):
+        observed.append(str(request.url))
+        return httpx.Response(201, json={"transport": {"sdp": SDP}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as upstream:
+        app.state.http = upstream
+        assert (await client.get("/status")).status_code == 200
+        for extra in [{}, {"X-Wake-Token": "made-up"}, {"X-Wake-Token": app.state.wake_grants.issue("http://localhost")}]:
+            assert (await client.post("/api/session", content=SDP, headers={**OFFER, **extra})).status_code == 403
+        expired = verified_offer()
+        token = expired["X-Wake-Token"]
+        app.state.wake_grants.pending[token] = (ORIGIN, 0)
+        assert (await client.post("/api/session", content=SDP, headers=expired)).status_code == 403
+        assert (await client.post("/api/session/from-wake", json={"utterance": "Hey Yoda"})).status_code == 404
+        assert (await client.post("/api/wake-listener", content=SDP, headers=OFFER)).status_code == 404
+        assert observed == []
+        valid = verified_offer()
+        replies = await asyncio.gather(*(client.post("/api/session", content=SDP, headers=valid) for _ in range(2)))
+        assert sorted(r.status_code for r in replies) == [201, 403]
+        assert observed == [LIVE_URL]

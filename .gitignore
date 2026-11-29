@@ -24,7 +24,6 @@ src/outputs/
 
 # Dependencies
 requirements.txt
-uv.lock 
 voice_assistant/data/
 voice_assistant/data/conversation_memory.json
 

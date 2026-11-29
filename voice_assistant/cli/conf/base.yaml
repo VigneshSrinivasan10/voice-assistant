@@ -24,7 +24,7 @@ llm:
   echo: false
 
 stream:
-  wake_word: "computer"
+  wake_word: "hey yoda"
   modality: "audio"
   mode: "send-receive"
   can_interrupt: true

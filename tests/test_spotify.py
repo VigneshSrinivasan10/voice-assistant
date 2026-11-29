@@ -307,3 +307,17 @@ class TestSpotifyIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_private_token_cache_preserves_previous_token_on_failure(tmp_path):
+    from voice_assistant.features.spotify import SpotifyCache
+
+    path = tmp_path / "spotify-cache"
+    cache = SpotifyCache(cache_path=str(path))
+    token = {"refresh_token": "test-only"}
+    cache.save_token_to_cache(token)
+    assert path.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(TypeError):
+        cache.save_token_to_cache({"invalid": object()})
+    assert cache.get_cached_token() == token
+    assert list(tmp_path.iterdir()) == [path]
