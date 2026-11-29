@@ -98,11 +98,12 @@ def profile_lookup(fields, role, spoken_name):
     profile = household_profile()
     if profile is None:
         return "The personal profile is unavailable. Ask for any detail needed for this request."
-    if role is None and spoken_name:
+    if role in {None, "default"} and spoken_name:
         matches = [r for r, (key, _) in ROLES.items()
                    if isinstance(profile.get(key), str) and profile[key].casefold() == spoken_name.casefold()]
-        if len(matches) == 1:
-            role = matches[0]
+        role = matches[0] if len(matches) == 1 else None
+    elif role == "default":
+        role = "owner"
     result = {}
     for field in fields:
         if field in {"home", "home_neighborhood", "temperature_unit", "distance_unit", "clock_format"} or role == "owner":
@@ -122,7 +123,8 @@ def profile_lookup(fields, role, spoken_name):
     return json.dumps(result, ensure_ascii=False)
 
 
-def run_tool(name: str, arguments: str, spotify: SpotifyService | None, speaker_role: Role | None = "owner") -> str:
+def run_tool(name: str, arguments: str, spotify: SpotifyService | None,
+             speaker_role: Role | Literal["default"] | None = "default") -> str:
     if name not in FUNCTIONS:
         return "This assistant does not have that tool."
     try:

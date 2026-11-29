@@ -29,6 +29,7 @@ def anyio_backend():
 async def client(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-private-key")
     monkeypatch.delenv("SPOTIFY_CLIENT_ID", raising=False)
+    monkeypatch.delenv("VOICE_SPEAKER_IDENTIFICATION", raising=False)
     async with app.router.lifespan_context(app):
         def create(request):
             assert str(request.url) == LIVE_URL
@@ -219,11 +220,38 @@ async def test_profile_discloses_only_requested_fields(client, tmp_path, monkeyp
     assert "unavailable" in await lookup("missing", ["user_name"])
 
 
+async def test_saved_owner_profile_works_with_voice_identification_off(client, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".voice-profile.json").write_text(json.dumps({
+        "user_name": "Example Owner", "partner_name": "Example Partner",
+    }))
+    # A voiceprint from a previous installation must not start matching again.
+    (tmp_path / ".voiceprints.json").write_text("unused enrollment")
+    prints = app.state.voiceprints
+    monkeypatch.setattr(prints, "read", Mock(side_effect=AssertionError("read an unused voiceprint")))
+    monkeypatch.setattr(prints, "match_result", Mock(side_effect=AssertionError("matched live audio")))
+    assert (await client.get("/status")).json()["speaker_identification"] is False
+    response = await client.post("/api/session", content=SDP, headers=verified_offer())
+    session = response.json()
+    assert response.status_code == 201 and session["speaker_matching"] is False
+    headers = {"Origin": ORIGIN, "X-Voice-Session": session["session_key"]}
+    audio = {**headers, "Content-Type": "application/octet-stream"}
+    assert (await client.post("/api/speakers/match/1", headers=audio, content=b"xx")).status_code == 400
+    for name, expected in [(None, "Example Owner"), ("Example Partner", "Example Partner")]:
+        call = {"name": "personal_profile", "call_id": expected, "speaker_turn": 1,
+                "arguments": json.dumps({"fields": ["user_name"], "spoken_name": name})}
+        result = await client.post("/api/tool", json=call, headers=headers)
+        assert json.loads(result.json()["output"]) == {"user_name": expected}
+    prints.read.assert_not_called()
+    prints.match_result.assert_not_called()
+
+
 async def test_local_enrollment_and_per_turn_profile_lookup(client, tmp_path, monkeypatch):
     import numpy as np
     from voice_assistant import speakers
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VOICE_SPEAKER_IDENTIFICATION", "1")
     facts = {"user_name": "Example Owner", "partner_name": "Example Partner", "child_name": "Example Child",
              "child_age_years": 7, "child_name_pronunciation": "KYE", "partner_favorite_artists": ["Example Band"],
              "child_favorite_artists": [], "home": "Example Town", "home_neighborhood": "Example District",

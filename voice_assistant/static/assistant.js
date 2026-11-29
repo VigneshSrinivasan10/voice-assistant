@@ -32,6 +32,7 @@ async function refreshSettings() {
         const settings = await response.json();
         configured = settings.configured;
         byId("model").textContent = [settings.model, settings.voice].join(" · ");
+        byId("speaker-profiles").hidden = settings.speaker_identification !== true;
         const linked = settings.spotify === "connected";
         byId("spotify-dot").classList.toggle("connected", linked);
         byId("spotify-state").textContent = {connected: "Linked", unlinked: "Unlinked", unconfigured: "Setup needed"}[settings.spotify];

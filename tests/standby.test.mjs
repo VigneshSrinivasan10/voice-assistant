@@ -35,13 +35,15 @@ async function openWithPendingPermission(preferences) {
     vm.runInNewContext(script, {document, window, navigator, location: {search: ""}, fetch, URLSearchParams,
         AbortController, clearTimeout, setTimeout});
     await settle();
-    return {mic: elements.get("mic-power"), state: elements.get("state"), microphone, requests};
+    return {mic: elements.get("mic-power"), state: elements.get("state"), profiles: elements.get("speaker-profiles"),
+        microphone, requests};
 }
 
 test("opening requests local microphone permission automatically and honours a manual off across reloads", async () => {
     const preferences = new Map();
     const first = await openWithPendingPermission(preferences);
     assert.equal(first.microphone.length, 1);
+    assert.equal(first.profiles.hidden, true);
     assert.equal(first.state.textContent, "Opening microphone");
     first.mic.dispatchEvent(new Event("click"));
     let stopped = false;
@@ -317,6 +319,19 @@ test("a qualifier restores the speaker and keeps the cloud call open", t => {
     c.tick(550);
     assert.deepEqual(c.events, []);
     assert.deepEqual(c.tones, []);
+});
+
+test("a name that sounds like a standby command stays in the conversation", t => {
+    const c = call(t);
+    c.caption("Scott ", 0, 230);
+    c.caption("blessing.", 230, 710);
+    c.tick(1000);
+    assert.equal(c.session.phase, "active");
+    assert.equal(c.speaker.muted, false);
+    assert.deepEqual(c.tones, []);
+    c.caption("Stop listening.", 2700, 3300);
+    c.tick(501);
+    c.verifyClosed();
 });
 
 test("quotes, negation, music, assistant speech and a qualified partial stay in conversation", t => {

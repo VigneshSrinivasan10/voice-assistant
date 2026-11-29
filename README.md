@@ -14,7 +14,13 @@ Say **“Stop listening”** to close the GPT-Live call and resume local wake li
 
 A new checkout uses [port 7860](http://127.0.0.1:7860). When a Spotify callback is already configured, the launcher uses its port so account linking works with the registered address. Set `PORT` to override it. All entry points bind to this device.
 
-## Recognize household voices
+## Household profiles
+
+By default Yoda uses the owner's saved profile when you say “me” or “my”. Asking “What's my name?” reads the name from that profile. Another household member can introduce themselves for a personal question. Live calls skip voice matching and go straight to the profile lookup.
+
+### Optional voice identification
+
+To enable automatic matching for a shared device, set `VOICE_SPEAKER_IDENTIFICATION=1` in `.env` and restart the assistant.
 
 Open **Voice profiles** in the assistant. Choose a person and let them record three five-second samples in their normal voice, using the microphone they will use for conversations. Choose **Test a voice** and say a different sentence to check the match. Repeat for the other people. **Forget this voice** removes the selected voiceprint.
 

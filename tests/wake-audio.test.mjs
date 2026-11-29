@@ -86,6 +86,16 @@ test("the louder wake tone alone produces no speaker turn or match", () => {
     assert.deepEqual(messages, []);
 });
 
+test("calls with voice identification off send speech without producing speaker clips", () => {
+    const {messages, mode, feed, node} = processor();
+    mode("arm"); mode("hold");
+    mode("play", {speakers: false});
+    assert.ok(feed(.2, 32000).every(x => Math.abs(x - .2) < 1e-6));
+    feed(0, 10000);
+    assert.equal(node.sampler, null);
+    assert.deepEqual(messages, []);
+});
+
 test("backlogged requests preserve their real speaker boundaries and quiet first sounds", () => {
     const {messages, mode, feed} = processor();
     mode("arm"); mode("hold");

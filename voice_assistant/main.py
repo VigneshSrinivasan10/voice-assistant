@@ -49,12 +49,22 @@ def speaking_preferences():
     return "\n\nPersonal speaking preferences\n" + "\n".join(rules) if rules else ""
 
 
-def session_config():
+def speaker_identification_enabled():
+    return os.getenv("VOICE_SPEAKER_IDENTIFICATION", "").strip() == "1"
+
+
+def session_config(*, speaker_matching=False):
     instructions = PACKAGE.joinpath("voice_instructions.md").read_text(encoding="utf-8")
     preferences = speaking_preferences()
+    if speaker_matching:
+        profile_context = "Use this turn's local speaker match for personal questions. If the lookup asks who is speaking, ask once."
+    else:
+        profile_context = ("Personal questions use the saved owner's profile by default. For 'What's my name?', "
+                           "look up the owner's name and answer directly. If someone explicitly introduces themselves "
+                           "for this request, use their stated name in the lookup.")
     return {
         "model": os.getenv("OPENAI_LIVE_MODEL", "gpt-live-1.1"),
-        "instructions": instructions + preferences,
+        "instructions": instructions + "\n\n" + profile_context + preferences,
         "audio": {"output": {"voice": os.getenv("OPENAI_LIVE_VOICE", "marin")}},
         "wake_policy": {"type": "speech"},
         "idle_timeout_s": 30,
@@ -92,7 +102,7 @@ def session_config():
                     "or a necessary question. If a change is uncertain, read the player's "
                     "volume or now-playing status, as appropriate, before attempting another change. Draft messages "
                     "for the user to review. Return a short answer suitable for speaking."
-                ) + preferences,
+                ) + "\n\n" + profile_context + preferences,
                 "tools": [*tool_definitions(), {"type": "web_search"}],
             },
         },
@@ -122,7 +132,7 @@ class Conversation:
             if not self.open:
                 return "The conversation ended before the action started."
             try:
-                if call.name == "personal_profile" and (self.speaker_matching or voiceprints.path.exists()):
+                if call.name == "personal_profile" and self.speaker_matching:
                     role = self.speakers_by_turn.get(call.speaker_turn)
                     if role and role not in voiceprints.read():
                         role = None
@@ -221,6 +231,7 @@ def status(request: Request):
         "status": "ok", "configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
         "model": os.getenv("OPENAI_LIVE_MODEL", "gpt-live-1.1"),
         "voice": os.getenv("OPENAI_LIVE_VOICE", "marin"),
+        "speaker_identification": speaker_identification_enabled(),
         "spotify": ("connected" if spotify.has_authorization() else "unlinked") if spotify else "unconfigured",
     }
 
@@ -294,7 +305,8 @@ async def local_wake(socket: WebSocket):
 
 async def create_live_session(request: Request, offer: str):
     key = project_key()
-    config = session_config()
+    matching = speaker_identification_enabled() and request.app.state.voiceprints.path.exists()
+    config = session_config(speaker_matching=matching)
     try:
         response = await request.app.state.http.post(
             LIVE_URL, headers={"Authorization": f"Bearer {key}"},
@@ -328,7 +340,6 @@ async def create_live_session(request: Request, offer: str):
             conv.open = False
             del sessions[token]
     token = secrets.token_urlsafe(32)
-    matching = request.app.state.voiceprints.path.exists()
     sessions[token] = Conversation(speaker_matching=matching)
     return JSONResponse({"sdp": answer, "session_key": token, "idle_timeout_s": config["idle_timeout_s"],
                          "speaker_matching": matching}, status_code=201,
