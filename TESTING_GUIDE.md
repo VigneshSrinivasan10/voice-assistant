@@ -53,7 +53,7 @@ The Node tests cover fragmented and duplicate speech, a command during an assist
 
 ## Browser checks
 
-Start the assistant with `./start-assistant.sh` and use its printed loopback address. Choose **Enable “Hey Yoda”** and say the wake phrase for each new call. A real GPT-Live call consumes API usage. Use a simulated Spotify player when evaluating playback commands without changing your own playback.
+Start the assistant with `./start-assistant.sh` and open its printed loopback address. Allow microphone access if prompted. Wait for **Listening for “Hey Yoda”**, then say the wake phrase for each new call. A real GPT-Live call consumes API usage. Use a simulated Spotify player when evaluating playback commands without changing your own playback.
 
 | Scenario | What to check |
 | --- | --- |

@@ -25,8 +25,6 @@ h1 { font-size: clamp(19px, 3.5vw, 24px); font-weight: 640; letter-spacing: -.04
 button, footer a { font: inherit; font-size: 14px; font-weight: 600; }
 button { min-height: 44px; border-radius: 24px; border: 1px solid #61766a; background: transparent; color: var(--paper); padding: 10px 18px; cursor: pointer; }
 button:hover { background: #304138; } button:disabled { opacity: .65; cursor: default; }
-.primary { background: var(--mint); border-color: transparent; color: #13261a; }
-.primary:hover { background: #d2fce1; }
 :focus-visible { outline: 2px solid var(--mint); outline-offset: 4px; }
 .transcript { margin: 30px 0 0; }
 .transcript h2 { font-size: 17px; font-weight: 600; letter-spacing: -.025em; margin-bottom: 12px; }
@@ -42,3 +40,16 @@ footer div { flex-wrap: wrap; gap: 8px; font-size: 13px; }
 .connection-dot.connected { background: var(--mint); } footer a { color: var(--mint); text-underline-offset: 4px; }
 @media (max-width: 460px) { main { width: calc(100% - 28px); } .studio { min-height: 285px; } .utterance { grid-template-columns: 60px 1fr; } }
 @media (prefers-reduced-motion: reduce) { .studio .voice-symbol i { animation: none !important; } }
+#current-speaker { color: var(--mint); margin-top: 8px; font-size: 14px; }
+.setup { max-width: 620px; }
+.setup a { color: var(--mint); font-size: 14px; text-underline-offset: 4px; }
+.setup-card { display: grid; gap: 14px; padding: clamp(20px, 5vw, 36px); border: 1px solid var(--line); border-radius: 22px; background: #19231e; }
+.setup-card label { font-weight: 600; }
+.setup-card select { width: 100%; font: inherit; background: #101614; padding: 10px; color: var(--paper); border: 1px solid #61766a; border-radius: 8px; }
+.setup-card h2 { margin-top: 12px; font-size: 24px; }
+.setup-card p, .setup-note { color: var(--muted); line-height: 1.5; }
+.setup-card blockquote { margin: 0; font-size: 21px; line-height: 1.4; border-left: 3px solid var(--mint); padding-left: 12px; }
+.setup-card .controls { justify-content: start; }
+.setup-card progress { width: 100%; accent-color: var(--mint); }
+#record { color: #112118; border-color: var(--mint); background: var(--mint); }
+.setup-note { margin: 16px 2px; font-size: 14px; }

@@ -22,14 +22,15 @@
                 <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
             </div>
             <div role="status">
-                <h2 id="state">Ready to talk</h2>
-                <p id="hint">Enable local listening. OpenAI connects when this computer hears “Hey Yoda”.</p>
+                <h2 id="state">Getting ready</h2>
+                <p id="hint">Checking the local voice assistant.</p>
+                <p id="current-speaker" hidden></p>
             </div>
             <div class="controls">
-                <button id="start" class="primary" type="button">Enable “Hey Yoda”</button>
+                <button id="mic-power" type="button" hidden>Turn mic off</button>
                 <button id="wake" type="button" hidden>Back to standby</button>
                 <button id="mute" type="button" aria-pressed="false" hidden>Mute mic</button>
-                <button id="play-audio" type="button" hidden>Enable speaker</button>
+                <button id="play-audio" type="button" hidden>Resume audio</button>
             </div>
             <audio id="speaker" autoplay></audio>
         </section>
@@ -43,7 +44,8 @@
 
         <footer>
             <div><span class="connection-dot" id="spotify-dot" aria-hidden="true"></span><strong>Spotify</strong><span id="spotify-state"></span></div>
-            <a id="spotify-connect" href="/spotify/connect" target="_blank" rel="noopener noreferrer" hidden>Connect Spotify <span aria-hidden="true">↗</span></a>
+            <div><a href="/speakers">Voice profiles</a>
+                <a id="spotify-connect" href="/spotify/connect" target="_blank" rel="noopener noreferrer" hidden>Connect Spotify <span aria-hidden="true">↗</span></a></div>
         </footer>
         <p id="notice" role="status" hidden></p>
     </main>

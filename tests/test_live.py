@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from voice_assistant.features.spotify import SpotifyService
-from voice_assistant.main import LIVE_URL, app
+from voice_assistant.main import LIVE_URL, app, session_config
 
 ORIGIN = "http://127.0.0.1:7860"
 SDP = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
@@ -36,9 +36,15 @@ async def client(monkeypatch):
             assert body["transport"] == {"type": "webrtc", "sdp": SDP}
             assert "test-private-key" not in str(body)
             assert body["session"]["delegation"]["type"] == "responses"
-            assert body["session"]["idle_timeout_s"] == 10
+            assert body["session"]["delegation"]["acknowledgement_delay_ms"] == 800
+            assert "session.thinking.append" in body["session"]["client"]["data_channel"]["allowed_client_events"]
+            assert body["session"]["idle_timeout_s"] == 30
             tools = {t.get("name"): t for t in body["session"]["delegation"]["responses"]["tools"]}
             assert "spotify_play" in tools
+            assert set(tools["spotify_play"]["parameters"]["required"]) == {"kind", "query", "device_name"}
+            playback = tools["spotify_playback"]
+            assert playback["strict"] and set(playback["parameters"]["required"]) == {"action", "device_name"}
+            assert "transfer" in playback["parameters"]["properties"]["action"]["enum"]
             volume = tools["spotify_volume"]
             assert volume["strict"] and volume["parameters"]["additionalProperties"] is False
             assert set(volume["parameters"]["required"]) == {"action", "percent", "device_name"}
@@ -57,7 +63,7 @@ async def start(client):
     response = await client.post("/api/session", content=SDP, headers=verified_offer())
     assert response.status_code == 201
     assert response.json()["sdp"] == SDP
-    assert response.json()["idle_timeout_s"] == 10
+    assert response.json()["idle_timeout_s"] == 30
     assert "test-private-key" not in response.text
     return {"Origin": ORIGIN, "X-Voice-Session": response.json()["session_key"]}
 
@@ -120,6 +126,112 @@ async def test_unlinked_spotify_allows_conversation(client):
     assert (await client.post("/api/tool", json=call, headers={"Origin": ORIGIN})).status_code == 403
 
 
+@pytest.mark.parametrize("action,play", [("resume", True), ("transfer", False)])
+async def test_drummerbot_connect_precedes_bluetooth_and_repeated_requests_act_once(client, tmp_path, action, play):
+    bluetooth = Mock()
+    player = app.state.spotify = SpotifyService("test", "test", cache_path=tmp_path / "cache", bluetooth=bluetooth)
+    player.has_authorization = Mock(return_value=True)
+    player.sp = Mock()
+    player.sp.devices.return_value = {"devices": [
+        {"id": "pc", "name": "Laptop", "is_active": True},
+        {"id": "home", "name": "Drummerbot", "is_active": False},
+    ]}
+    headers = await start(client)
+    call = {"name": "spotify_playback", "call_id": action, "arguments": json.dumps({"action": action, "device_name": None})}
+    responses = await asyncio.gather(*(client.post("/api/tool", headers=headers, json=call) for _ in range(2)))
+    assert all("Drummerbot" in r.json()["output"] for r in responses)
+    player.sp.transfer_playback.assert_called_once_with("home", force_play=play)
+    player.sp.start_playback.assert_not_called()
+    bluetooth.prepare.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["track", "artist"])
+async def test_music_and_destination_travel_in_one_play_request(client, tmp_path, kind):
+    player = app.state.spotify = SpotifyService("test", "test", cache_path=tmp_path / "cache")
+    player.has_authorization = Mock(return_value=True)
+    player.sp = Mock()
+    player.sp.devices.return_value = {"devices": [{"id": "home", "name": "Drummerbot"}]}
+    item = {"name": "Song", "artists": [{"name": "Artist"}], "id": "id", "album": {"name": "Album"}, "uri": "uri"}
+    player.sp.search.return_value = {kind + "s": {"items": [item]}}
+    call = {"name": "spotify_play", "call_id": kind, "arguments": json.dumps({"kind": kind, "query": "Song by Artist", "device_name": "Drummer Bot"})}
+    r = await client.post("/api/tool", headers=await start(client), json=call)
+    assert "on Drummerbot." in r.json()["output"]
+    target = {"uris": ["uri"]} if kind == "track" else {"context_uri": "uri"}
+    player.sp.start_playback.assert_called_once_with(device_id="home", **target)
+    player.sp.transfer_playback.assert_not_called()
+
+
+async def test_profile_discloses_only_requested_fields(client, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / ".voice-profile.json"
+    path.write_text(json.dumps({
+        "home": "Example Town", "temperature_unit": "Fahrenheit", "child_name": "Example Child",
+    }), encoding="utf-8")
+    headers = await start(client)
+    assert "Example Child" not in json.dumps(session_config())
+    assert "Example Town" not in (await client.get("/status")).text
+
+    async def lookup(call_id, fields):
+        call = {"name": "personal_profile", "call_id": call_id, "arguments": json.dumps({"fields": fields})}
+        return (await client.post("/api/tool", json=call, headers=headers)).json()["output"]
+
+    assert json.loads(await lookup("forecast", ["home", "temperature_unit"])) == {
+        "home": "Example Town", "temperature_unit": "Fahrenheit",
+    }
+    assert json.loads(await lookup("family", ["child_name"])) == {"child_name": "Example Child"}
+    assert "invalid" in await lookup("all", ["*"])
+    path.unlink()
+    assert "unavailable" in await lookup("missing", ["user_name"])
+
+
+async def test_local_enrollment_and_per_turn_profile_lookup(client, tmp_path, monkeypatch):
+    import numpy as np
+    from voice_assistant import speakers
+
+    monkeypatch.chdir(tmp_path)
+    facts = {"user_name": "Example Owner", "partner_name": "Example Partner", "child_name": "Example Child",
+             "child_age_years": 7, "home": "Example Town", "temperature_unit": "Celsius"}
+    (tmp_path / ".voice-profile.json").write_text(json.dumps(facts))
+    vectors = np.eye(256, dtype=np.float32)
+    monkeypatch.setattr(speakers, "embedding", lambda pcm, **kwargs: vectors[pcm[0]])
+    origin = {"Origin": ORIGIN}
+    audio = {**origin, "Content-Type": "application/octet-stream"}
+    assert (await client.get("/speakers")).status_code == 200
+    assert "Example Owner" not in (await client.get("/speakers")).text
+    assert (await client.post("/api/speakers")).status_code == 403
+    assert (await client.post("/api/speakers/test", headers=origin, content=b"bad")).status_code == 415
+    assert (await client.post("/api/speakers/test", headers=audio, content=b"x" * 160001)).status_code == 413
+    for i, role in enumerate(["owner", "partner", "child"], 1):
+        enrollment = bytes([i]) * speakers.SAMPLE_COUNT * speakers.SAMPLE_BYTES
+        r = await client.post(f"/api/speakers/{role}/enroll", content=enrollment, headers=audio)
+        assert r.status_code == 204
+    assert (await client.post("/api/speakers", headers=origin)).json() == [
+        {"role": role, "name": name, "enrolled": True} for role, name in zip(speakers.ROLES, list(facts.values())[:3])]
+    assert (await client.post("/api/speakers/test", headers=audio, content=b"\x02\x02")).json() == {"name": "Example Partner"}
+    assert (await client.post("/api/speakers/match/1", headers=audio, content=b"\x02\x02")).status_code == 403
+    first, second = await start(client), await start(client)
+    for turn, index in [(1, 2), (2, 3), (3, 4), (4, 1)]:
+        matched = await client.post(f"/api/speakers/match/{turn}", headers={**audio, **first}, content=bytes([index, 0]))
+        assert matched.status_code == 200
+
+    async def lookup(headers, call_id, turn, fields, spoken_name=None):
+        args = {"fields": fields, "spoken_name": spoken_name}
+        call = {"name": "personal_profile", "arguments": json.dumps(args), "call_id": call_id, "speaker_turn": turn}
+        return json.loads((await client.post("/api/tool", headers=headers, json=call)).json()["output"])
+
+    assert await lookup(first, "child", 2, ["user_name", "user_age_years"]) == {"user_name": "Example Child", "user_age_years": 7}
+    assert await lookup(first, "partner", 1, ["user_name", "partner_name"]) == {"user_name": "Example Partner", "partner_name": "Example Owner"}
+    assert await lookup(first, "owner", 4, ["user_name"]) == {"user_name": "Example Owner"}
+    for headers, turn in [(first, 3), (first, None), (second, 2)]:
+        answer = await lookup(headers, "unknown-" + str(turn), turn, ["user_name", "temperature_unit"])
+        assert answer["temperature_unit"] == "Celsius" and "speaker_clarification" in answer and "user_name" not in answer
+    assert await lookup(first, "introduction", 3, ["user_age_years"], "Example Child") == {"user_age_years": 7}
+    assert (await client.delete("/api/speakers/partner", headers=origin)).status_code == 204
+    assert "speaker_clarification" in await lookup(first, "forgotten", 1, ["user_name"])
+    assert (await client.delete("/api/session", headers=first)).status_code == 204
+    assert (await client.post("/api/speakers/match/5", headers={**audio, **first}, content=b"\x01\x00")).status_code == 403
+
+
 async def test_repeated_spoken_volume_change_adjusts_named_player_once(client, tmp_path):
     player = app.state.spotify = SpotifyService("test", "test", cache_path=tmp_path / "cache")
     player.has_authorization = Mock(return_value=True)
@@ -150,9 +262,11 @@ async def test_spotify_oauth_return(client):
     bad = await client.get("/callback", params={"code": "test-code", "state": "incorrect"})
     assert bad.status_code == 400
     player.oauth.get_access_token.assert_not_called()
+    player.forget_saved_device.assert_not_called()
     callback = await client.get("/callback", params={"code": "test-code", "state": state})
     assert callback.headers["location"] == "/?spotify=connected"
     player.oauth.get_access_token.assert_called_once_with("test-code", as_dict=False, check_cache=False)
+    player.forget_saved_device.assert_called_once_with()
     replay = await client.get("/callback", params={"code": "test-code", "state": state})
     assert replay.status_code == 400
 

@@ -10,7 +10,7 @@ function processor() {
         registerProcessor: (_, cls) => { Worklet = cls; }};
     vm.runInNewContext(readFileSync(new URL("../voice_assistant/static/wake-audio.js", import.meta.url), "utf8"), context);
     const node = new Worklet();
-    const mode = (name) => node.port.onmessage({data: {mode: name}});
+    const mode = (name, extra = {}) => node.port.onmessage({data: {mode: name, ...extra}});
     const feed = (value, length = 128) => {
         const output = new Float32Array(length);
         node.process([[new Float32Array(length).fill(value)]], [[output]]);
@@ -52,4 +52,26 @@ test("the microphone stays closed on an unsolicited play or an overlong handshak
     assert.ok(messages.includes("overflow"));
     mode("play");
     assert.ok(feed(.5).every(x => x === 0));
+});
+
+test("speaker clips follow the outbound request and turn changes only after wake", () => {
+    const {mode, feed, messages} = processor();
+    mode("arm");
+    feed(.6, 320);
+    mode("hold");
+    feed(.2, 1600);
+    assert.equal(messages.length, 1);
+    mode("play", {speakers: true});
+    feed(.2, 16000);
+    feed(0, 12000);
+    feed(.4, 70000); // One bounded clip for a long utterance.
+    feed(0, 12000);
+    const clips = messages.filter(m => m.kind === "speaker-clip");
+    assert.deepEqual(clips.map(m => m.turn), [1, 2]);
+    assert.ok(new Int16Array(clips[0].pcm).every(x => x === Math.round(.2 * 32767)));
+    assert.equal(clips[1].pcm.byteLength, 3 * 16000 * 2);
+    assert.deepEqual(messages.filter(m => m.kind === "speaker-end").map(m => m.turn), [1, 2]);
+    mode("off");
+    feed(.7, 16000);
+    assert.equal(messages.at(-1).kind, "speaker-end");
 });

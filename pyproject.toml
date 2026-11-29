@@ -13,6 +13,8 @@ dependencies = [
     "httpx>=0.27,<1",
     "pydantic>=2.8,<3",
     "numpy>=1.24,<3",
+    "kaldi-native-fbank>=1.20,<2",
+    "webrtcvad-wheels>=2.0.14,<3",
     "onnxruntime>=1.18,<2",
     "python-dotenv>=1,<2",
     "requests>=2.32,<3",
@@ -29,7 +31,7 @@ assistant = "voice_assistant.main:main"
 include = ["voice_assistant", "voice_assistant.features"]
 
 [tool.setuptools.package-data]
-voice_assistant = ["index.html", "voice_instructions.md", "static/*", "wake_model/*"]
+voice_assistant = ["index.html", "speakers.html", "voice_instructions.md", "static/*", "wake_model/*", "speaker_model/*"]
 
 [dependency-groups]
 dev = ["pytest>=8"]

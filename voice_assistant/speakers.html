@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta name="referrer" content="no-referrer">
+    <title>Voice profiles · Voice assistant</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/static/assistant.css">
+    <script src="/static/speakers.js" type="module"></script>
+</head>
+<body>
+    <main class="setup">
+        <header><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><h1>Voice profiles</h1></div>
+            <a href="/">Back to assistant</a></header>
+        <section class="setup-card" aria-label="Record voice samples">
+            <label for="person">Whose voice?</label>
+            <select id="person" disabled></select>
+            <h2 id="sample-title">Record your voice</h2>
+            <label id="question-option" hidden><input type="checkbox" id="ask-aloud" checked> Play the question aloud</label>
+            <p id="instructions"></p>
+            <blockquote id="phrase"></blockquote>
+            <progress id="progress" max="5" value="0" aria-label="Recording progress" hidden></progress>
+            <div class="controls">
+                <button id="record" type="button" disabled>Record sample</button>
+                <button id="test-voice" type="button" disabled>Test a voice</button>
+                <button id="cancel" type="button" hidden>Cancel recording</button>
+                <button id="forget" type="button" hidden>Forget this voice</button>
+            </div>
+            <p id="result" role="status" aria-live="polite">Loading profiles…</p>
+        </section>
+        <p class="setup-note">Each person records three samples. This computer keeps one voiceprint per person and discards the recordings. You can erase a voiceprint here at any time.</p>
+    </main>
+</body>
+</html>

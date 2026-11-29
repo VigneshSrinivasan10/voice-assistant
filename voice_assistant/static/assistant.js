@@ -1,12 +1,18 @@
 const byId = (id) => document.getElementById(id);
-const start = byId("start");
+const micPower = byId("mic-power");
 const wake = byId("wake");
 const mute = byId("mute");
 const speaker = byId("speaker");
 const playAudio = byId("play-audio");
 const captions = byId("captions");
 let current = null;
-let configured = true;
+let configured = false;
+const micPreference = "hey-yoda-mic-off";
+const micOffHint = "Turn the mic on to listen for “Hey Yoda”.";
+let pageOpen = true;
+let micOff = false;
+let micRequest = null;
+let detectorRetryMs = 1000;
 
 function show(title, detail) {
     byId("state").textContent = title;
@@ -32,9 +38,54 @@ async function refreshSettings() {
         byId("spotify-connect").hidden = settings.spotify === "unconfigured";
         byId("spotify-connect").firstChild.textContent = linked ? "Reconnect Spotify " : "Connect Spotify ";
         if (!configured && !current) show("API key needed", "Set OPENAI_API_KEY in the repo’s .env and restart.");
+        return configured;
     } catch {
         if (!current) show("Server unavailable", "Start the assistant on this device and reload the page.");
     }
+}
+
+function startListening() {
+    if (!pageOpen || !configured || micRequest) return;
+    micPower.hidden = false;
+    if (micOff) {
+        micPower.textContent = "Turn mic on";
+        show("Microphone off", micOffHint);
+        return;
+    }
+    micPower.textContent = "Turn mic off";
+    const request = micRequest = new AbortController();
+    detectorRetryMs = 1000;
+    // Hold one microphone across calls and standby, including when Spotify opens a second tab.
+    const listen = () => new Promise(release => {
+        if (request.signal.aborted) { release(); return; }
+        request.signal.addEventListener("abort", release, {once: true});
+        arm();
+    });
+    if (navigator.locks) {
+        show("Waiting for microphone", "One assistant tab listens at a time.");
+        navigator.locks.request("hey-yoda-listener", {signal: request.signal}, listen).catch(() => {
+            if (request.signal.aborted) return;
+            releaseMicrophone();
+            show("Microphone unavailable", "Try turning the mic on again.");
+        });
+    } else {
+        listen();
+    }
+}
+
+function releaseMicrophone() {
+    micRequest?.abort();
+    micRequest = null;
+    micPower.textContent = "Turn mic on";
+}
+
+function applyMicPreference(off) {
+    micOff = off;
+    if (off && current) end(current);
+    else if (off) {
+        releaseMicrophone();
+        show("Microphone off", micOffHint);
+    } else startListening();
 }
 
 function addCaption(session, event, role) {
@@ -76,6 +127,39 @@ function active(session) {
     return current === session && session.phase === "active";
 }
 
+function syncSpeaker(session) {
+    if (current === session) {
+        speaker.muted = session.phase === "ending" || session.commandTimer != null || Boolean(session.waitingForAnswer);
+    }
+}
+
+function releaseAnswer(session, delegation) {
+    if (!session.waitingForAnswer || session.waitingForAnswer.delegation !== delegation) return;
+    clearTimeout(session.answerTimer);
+    session.waitingForAnswer = null;
+    syncSpeaker(session);
+}
+
+function anticipateLookup(session, group) {
+    if (!group || session.waitingForAnswer?.delegation) return;
+    const words = group.words.textContent.toLowerCase().replace(/[’']/g, "").trim();
+    const lookup = /^(?:(?:hey )?yoda[, ]+)?(?:what time\b|whats (?:my name|the time)\b|what is (?:my name|the time)\b|tell me (?:my name|the time)\b)/.test(words);
+    const music = /^(?:(?:hey )?yoda[, ]+)?(?:please )?(?:play|pause|resume|skip|switch|move|transfer|send|turn|set|lower|raise)\b/.test(words) &&
+        /\b(?:spotify|music|song|track|album|playlist|volume|by|something|drummer[ -]?bot)\b/.test(words);
+    if (group.anticipating || lookup || music) {
+        if (!group.anticipating && !session.waitingForAnswer) {
+            group.anticipating = true;
+            session.waitingForAnswer = {delegation: null};
+            syncSpeaker(session);
+        }
+        // A qualified request can turn out to be ordinary conversation.
+        if (session.waitingForAnswer?.delegation === null) {
+            clearTimeout(session.answerTimer);
+            session.answerTimer = setTimeout(() => releaseAnswer(session, null), 2500);
+        }
+    }
+}
+
 function isStandbyCommand(text) {
     const sentence = text.trim().split(/[.!?]+\s+(?=\S)/u).at(-1);
     const words = sentence.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -94,37 +178,110 @@ function checkStandbyCommand(session, group) {
     // Split only across a pause in user speech in which an assistant reply began.
     const lastReply = session.groups.findLast(g => g.role === "assistant" && g.start < group.end);
     const parts = group.fragments;
-    const split = lastReply ? parts.findIndex((item, i) => i > 0 && item.start_ms - parts[i - 1].end_ms >= 400 &&
-        parts[i - 1].end_ms <= lastReply.start && lastReply.start <= item.start_ms) : -1;
+    const replyStarts = [lastReply?.start, session.withheldSpeechStart];
+    const split = parts.findIndex((item, i) => i > 0 && item.start_ms - parts[i - 1].end_ms >= 400 &&
+        replyStarts.some(start => parts[i - 1].end_ms <= start && start <= item.start_ms));
     if (isStandbyCommand(group.words.textContent) ||
         (split > 0 && isStandbyCommand(parts.slice(split).map(item => item.delta).join("")))) {
-        if (!pending) session.speakerBeforeCommand = speaker.muted;
-        speaker.muted = true;
         // Live captions arrive in fragments. Give a following qualifier a chance
         // to complete the sentence before treating it as a standalone command.
-        session.commandTimer = setTimeout(() => { if (active(session)) end(session, true); }, 500);
+        session.commandTimer = setTimeout(() => requestStandby(session), 500);
+        syncSpeaker(session);
     } else if (pending) {
         session.commandTimer = null;
-        speaker.muted = session.speakerBeforeCommand;
+        syncSpeaker(session);
     }
 }
 
-async function submitToolBatch(session, calls) {
+function showSpeaker(name) {
+    const label = byId("current-speaker");
+    label.hidden = !name;
+    label.textContent = name || "";
+}
+
+function shareSpeakerChange(session) {
+    const turn = session.speakerTurn;
+    if (!active(session) || !turn || turn.tag === undefined || (session.speakerTag ?? null) === turn.tag ||
+        session.events.readyState !== "open") return;
+    session.speakerTag = turn.tag;
+    const context = turn.tag ? "Household speaker " + turn.tag + " is speaking." : "The current speaker is unidentified.";
+    session.events.send(JSON.stringify({type: "session.thinking.append", delegation_id: null,
+        event_id: "speaker-" + turn.id, content: context + " Use this turn’s profile lookup for personal facts."}));
+}
+
+async function speakerEvent(session, data) {
+    if (!session.speakerMatching || session.muted || !["connecting", "active"].includes(session.phase)) return;
+    if (data.kind === "speaker-start") {
+        const turn = {id: data.turn, began: performance.now()};
+        turn.ready = new Promise(resolve => { turn.resolve = resolve; });
+        session.speakerTurn = turn;
+        showSpeaker(null);
+        return;
+    }
+    const turn = session.speakerTurn;
+    if (!turn || turn.id !== data.turn) return;
+    if (data.kind === "speaker-end") {
+        turn.ended = performance.now();
+    } else if (data.kind === "speaker-clip") {
+        try {
+            const response = await fetch("/api/speakers/match/" + turn.id, {method: "POST",
+                headers: {"Content-Type": "application/octet-stream", "X-Voice-Session": session.key},
+                body: data.pcm, signal: session.abort.signal});
+            if (!response.ok) return;
+            const {name, role} = await response.json();
+            turn.tag = {owner: "A", partner: "B", child: "C"}[role] ?? null;
+            if (current === session && session.speakerTurn === turn && !session.muted && session.phase !== "ending") {
+                showSpeaker(name ? "Speaking · " + name : "Speaker unrecognized");
+                shareSpeakerChange(session);
+            }
+        } catch {
+            // An unavailable match leaves this turn unidentified.
+        } finally {
+            turn.resolve();
+        }
+    }
+}
+
+async function submitToolBatch(session, calls, turn) {
     for (const item of calls) {
         if (!active(session)) return;
         let output;
+        const spotifyTask = item.name.startsWith("spotify_");
+        if (spotifyTask) {
+            session.spotifyPending = true;
+            clearTimeout(session.idleTimer);
+        }
         try {
+            const call = {call_id: item.call_id, name: item.name, arguments: item.arguments};
+            if (item.name === "personal_profile" && turn) {
+                let timeout;
+                await Promise.race([turn.ready, new Promise(resolve => { timeout = setTimeout(resolve, 1200); })]);
+                clearTimeout(timeout);
+                if (!active(session)) return;
+                call.speaker_turn = turn.id;
+            }
             const response = await fetch("/api/tool", {
                 method: "POST", headers: {"Content-Type": "application/json", "X-Voice-Session": session.key},
-                body: JSON.stringify({call_id: item.call_id, name: item.name, arguments: item.arguments}),
+                body: JSON.stringify(call),
                 signal: session.abort.signal,
             });
             if (!response.ok) throw new Error();
             output = (await response.json()).output;
         } catch {
             output = "The application could not confirm the outcome. Check status before repeating the action.";
+        } finally {
+            if (spotifyTask) {
+                session.spotifyPending = false;
+                if (active(session)) resetIdle(session);
+            }
         }
         if (!active(session)) return;
+        if (["local_time", "personal_profile", "spotify_play", "spotify_playback", "spotify_volume"].includes(item.name)) {
+            session.events.send(JSON.stringify({
+                type: "session.thinking.append", event_id: "result-" + item.call_id, delegation_id: null,
+                content: `Tool result for ${item.name}: ${output.slice(0, 600)}`,
+            }));
+        }
         session.events.send(JSON.stringify({
             type: "response.item.create",
             item: {type: "function_call_output", call_id: item.call_id, output},
@@ -155,8 +312,15 @@ function handleDelegation(session, envelope) {
         && event.response.id === batch.id) {
         session.batches.delete(id);
         if (event.type === "response.completed" && batch.calls.size) {
-            session.work = session.work.then(() => submitToolBatch(session, batch.calls.values()))
-                .catch(() => { if (active(session)) notice("The tool result could not reach OpenAI."); });
+            const turn = session.delegationTurns?.get(id);
+            session.work = session.work.then(() => submitToolBatch(session, batch.calls.values(), turn))
+                .catch(() => {
+                    releaseAnswer(session, id);
+                    if (active(session)) notice("The tool result could not reach OpenAI.");
+                });
+        } else {
+            session.delegationTurns?.delete(id);
+            releaseAnswer(session, id);
         }
     }
 }
@@ -172,17 +336,20 @@ function releaseSession(key) {
 
 function finish(session, title, detail, rearm = false) {
     if (current !== session) return;
+    rearm = rearm && !micOff;
     current = null;
+    showSpeaker(null);
     clearTimeout(session.timer);
     clearTimeout(session.idleTimer);
     clearTimeout(session.commandTimer);
+    clearTimeout(session.answerTimer);
     clearTimeout(session.disconnectTimer);
     session.abort.abort();
     session.socket?.close();
     session.gate?.port.postMessage({mode: "off"});
     session.gate?.disconnect();
     session.source?.disconnect();
-    session.context?.close().catch(() => {});
+    if (!rearm) session.context?.close().catch(() => {});
     session.output?.stream.getTracks().forEach((track) => track.stop());
     const mic = session.stream;
     if (mic && !rearm) mic.getTracks().forEach((track) => track.stop());
@@ -195,15 +362,14 @@ function finish(session, title, detail, rearm = false) {
     playAudio.hidden = true;
     mute.hidden = true;
     wake.hidden = true;
-    start.textContent = "Enable “Hey Yoda”";
-    start.disabled = false;
     show(title, detail);
-    if (rearm) arm(mic);
+    if (rearm) arm(mic, session.context);
+    else releaseMicrophone();
 }
 
 function resetIdle(session) {
     clearTimeout(session.idleTimer);
-    session.idleTimer = setTimeout(() => end(session, true), session.idleTimeoutMs);
+    if (!session.spotifyPending) session.idleTimer = setTimeout(() => end(session, true), session.idleTimeoutMs);
 }
 
 function handleEvent(session, message) {
@@ -212,21 +378,47 @@ function handleEvent(session, message) {
     try { event = JSON.parse(message.data); } catch { return; }
     if (event.type === "session.closed") {
         const rearm = session.phase !== "ending" || session.returnToStandby;
-        finish(session, "Listening off", "Enable “Hey Yoda” when you’re ready.", rearm);
+        finish(session, "Microphone off", micOffHint, rearm);
     } else if (event.type === "session.started" && session.phase === "connecting") {
         clearTimeout(session.timer);
         session.phase = "active";
+        shareSpeakerChange(session);
         mute.hidden = false;
         wake.hidden = false;
         resetIdle(session);
         listening(session);
     } else if (active(session)) {
         if (event.type === "session.paused") { end(session, true); return; }
-        if (event.type === "session.input_transcript.delta" || event.type === "session.output_transcript.delta") {
+        if (event.type === "session.delegation.created" && event.delegation?.id) {
+            resetIdle(session);
+            const id = "quiet-" + event.delegation.id;
+            if (!session.seen.has(id) && session.events.readyState === "open") {
+                session.seen.add(id);
+                const turn = session.speakerTurn;
+                if (turn && !turn.claimed && performance.now() - turn.began >= 350 &&
+                    (turn.ended == null || performance.now() - turn.ended < 2500)) {
+                    session.delegationTurns.set(event.delegation.id, turn);
+                    turn.claimed = true;
+                }
+                clearTimeout(session.answerTimer);
+                session.waitingForAnswer = {delegation: event.delegation.id};
+                syncSpeaker(session);
+                // In Responses mode a session-wide silent update cancels the automatic spoken acknowledgment.
+                session.events.send(JSON.stringify({type: "session.thinking.append", event_id: id,
+                    delegation_id: null, content: ""}));
+            }
+        } else if (event.type === "session.input_transcript.delta" || event.type === "session.output_transcript.delta") {
             resetIdle(session);
             const isUser = event.type === "session.input_transcript.delta";
+            if (!isUser && session.waitingForAnswer) {
+                session.withheldSpeechStart = event.start_ms;
+                return;
+            }
             const group = addCaption(session, event, isUser ? "user" : "assistant");
-            if (isUser) checkStandbyCommand(session, group);
+            if (isUser) {
+                anticipateLookup(session, group);
+                checkStandbyCommand(session, group);
+            }
         } else if (event.type === "response.event") {
             resetIdle(session);
             handleDelegation(session, event);
@@ -253,37 +445,70 @@ function waitForIce(peer, signal) {
     });
 }
 
-function chime(context) {
+function chime(context, kind = "wake") {
     const note = context.createOscillator();
     const volume = context.createGain();
     const now = context.currentTime;
-    note.frequency.setValueAtTime(660, now);
+    const standby = kind === "standby";
+    const duration = standby ? 0.16 : 0.09;
+    note.frequency.setValueAtTime(standby ? 540 : 660, now);
+    if (standby) note.frequency.exponentialRampToValueAtTime(340, now + 0.11);
     volume.gain.setValueAtTime(0, now);
     volume.gain.linearRampToValueAtTime(0.15, now + 0.01);
-    volume.gain.exponentialRampToValueAtTime(0.0001, now + 0.085);
+    if (standby) volume.gain.setValueAtTime(0.12, now + 0.08);
+    volume.gain.exponentialRampToValueAtTime(0.0001, now + duration - 0.005);
     note.connect(volume).connect(context.destination);
     note.onended = () => { note.disconnect(); volume.disconnect(); };
     note.start(now);
-    note.stop(now + 0.09);
+    note.stop(now + duration);
 }
 
-async function arm(existingStream = null) {
+async function resumeWakeAudio(session) {
+    const {context, abort} = session;
+    if (context.state === "running") return;
+    const hint = setTimeout(() => {
+        if (current !== session || context.state === "running") return;
+        playAudio.hidden = false;
+        show("Browser paused audio", "Select Resume audio to start local wake listening.");
+    }, 400);
+    let onAbort;
+    try {
+        await new Promise((resolve, reject) => {
+            onAbort = resolve;
+            abort.signal.addEventListener("abort", onAbort, {once: true});
+            context.onstatechange = () => { if (context.state === "running") resolve(); };
+            context.resume().then(resolve, error => { if (error.name !== "NotAllowedError") reject(error); });
+        });
+    } finally {
+        clearTimeout(hint);
+        context.onstatechange = null;
+        abort.signal.removeEventListener("abort", onAbort);
+        if (current === session) playAudio.hidden = true;
+    }
+}
+
+function retryWakeDetector(session) {
+    if (current !== session || !["opening", "armed"].includes(session.phase)) return;
+    session.phase = "reconnecting";
+    session.gate?.port.postMessage({mode: "off"});
+    clearTimeout(session.timer);
+    show("Reconnecting to wake detector", "Local listening will resume automatically.");
+    session.timer = setTimeout(() => finish(session, "Reconnecting", "", true), detectorRetryMs);
+    detectorRetryMs = Math.min(detectorRetryMs * 2, 8000);
+}
+
+async function arm(existingStream = null, existingContext = null) {
     if (current) return;
-    const session = {phase: "opening", stream: existingStream, abort: new AbortController(), groups: [], seen: new Set(),
-        batches: new Map(), work: Promise.resolve(), muted: false};
+    const session = {phase: "opening", stream: existingStream, context: existingContext, abort: new AbortController(),
+        groups: [], seen: new Set(), batches: new Map(), delegationTurns: new Map(), work: Promise.resolve(), muted: false};
     current = session;
-    notice("");
-    start.textContent = "Turn mic off";
-    show("Opening microphone", "Allow microphone access for local wake detection.");
+    if (existingStream) notice("");
+    show("Opening microphone", "Allow microphone access if your browser asks.");
     try {
         if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode || !window.RTCPeerConnection) {
             throw new Error("Open the assistant on localhost in a browser with Web Audio and WebRTC.");
         }
-        // Request audio activation in the click handler, before microphone permission resolves.
-        const context = session.context = new AudioContext({sampleRate: 16000, latencyHint: "interactive"});
-        await context.resume();
-        if (current !== session) return;
-        if (context.sampleRate !== 16000) throw new Error("This browser cannot supply 16 kHz wake audio.");
+        // Active microphone capture lets browsers start Web Audio without a page click.
         const stream = existingStream || await navigator.mediaDevices.getUserMedia({audio: {
             channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
         }});
@@ -291,9 +516,13 @@ async function arm(existingStream = null) {
         session.stream = stream;
         for (const track of stream.getAudioTracks()) {
             track.enabled = true;
-            track.onended = () => finish(session, "Microphone disconnected", "Reconnect your microphone and enable listening.");
+            track.onended = () => finish(session, "Microphone disconnected", "Reconnect your microphone, then turn it on.");
         }
-        await context.audioWorklet.addModule("/static/wake-audio.js");
+        const context = session.context ??= new AudioContext({sampleRate: 16000, latencyHint: "interactive"});
+        await resumeWakeAudio(session);
+        if (current !== session) return;
+        if (context.sampleRate !== 16000) throw new Error("This browser cannot supply 16 kHz wake audio.");
+        if (!existingContext) await context.audioWorklet.addModule("/static/wake-audio.js");
         if (current !== session) return;
         const gate = session.gate = new AudioWorkletNode(context, "wake-audio", {
             channelCount: 1, channelCountMode: "explicit", outputChannelCount: [1],
@@ -304,14 +533,16 @@ async function arm(existingStream = null) {
         const url = new URL("/api/wake", location.href);
         url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
         const socket = session.socket = new WebSocket(url);
-        session.timer = setTimeout(() => finish(session, "Local detector unavailable", "Enable listening to try again."), 12000);
+        session.timer = setTimeout(() => retryWakeDetector(session), 12000);
         gate.port.onmessage = ({data}) => {
             if (current !== session) return;
             if (data === "overflow") {
-                finish(session, "Connection timed out", "OpenAI took too long to connect. Enable listening and try again.");
-            } else if (session.phase === "armed" && socket.readyState === WebSocket.OPEN) {
+                finish(session, "Connection timed out", "OpenAI took too long to connect. Turn the mic on to try again.");
+            } else if (data.kind) {
+                speakerEvent(session, data);
+            } else if (data instanceof ArrayBuffer && session.phase === "armed" && socket.readyState === WebSocket.OPEN) {
                 if (socket.bufferedAmount > 16000) {
-                    finish(session, "Local detector delayed", "Enable listening to start a fresh audio stream.");
+                    retryWakeDetector(session);
                 } else socket.send(data);
             }
         };
@@ -320,6 +551,7 @@ async function arm(existingStream = null) {
             const event = JSON.parse(data);
             if (event.type === "ready" && session.phase === "opening") {
                 clearTimeout(session.timer);
+                detectorRetryMs = 1000;
                 session.phase = "armed";
                 gate.port.postMessage({mode: "arm"});
                 show("Listening for “Hey Yoda”", "Wake detection runs on this computer. Say “Hey Yoda”, then ask your question.");
@@ -330,13 +562,16 @@ async function arm(existingStream = null) {
                 connectLive(session, event.token);
             }
         };
-        socket.onclose = socket.onerror = () => {
-            if (["opening", "armed"].includes(session.phase)) finish(session, "Local detector disconnected", "Enable listening to try again.");
+        socket.onclose = ({code}) => {
+            if (current !== session || !["opening", "armed"].includes(session.phase)) return;
+            if ([1003, 1008, 1011].includes(code)) {
+                finish(session, "Local detector unavailable", "Check the assistant server, then turn the mic on to try again.");
+            } else retryWakeDetector(session);
         };
     } catch (error) {
         const detail = {NotAllowedError: "Allow microphone access in your browser and try again.",
             NotFoundError: "Connect a microphone and try again.", NotReadableError: "The browser could not open the microphone."}[error.name];
-        finish(session, "Couldn’t enable listening", detail || error.message);
+        finish(session, "Microphone unavailable", detail || error.message);
     }
 }
 
@@ -347,7 +582,7 @@ async function connectLive(session, token) {
     mute.setAttribute("aria-pressed", "false");
     show("Heard “Hey Yoda”", "Go ahead. Your GPT-Live conversation is connecting.");
     try {
-        session.timer = setTimeout(() => finish(session, "Connection timed out", "Enable listening and try again."), 30000);
+        session.timer = setTimeout(() => finish(session, "Connection timed out", "Turn the mic on to try again."), 30000);
         const peer = session.peer = new RTCPeerConnection();
         peer.ontrack = ({track}) => {
             if (current !== session) return;
@@ -358,11 +593,11 @@ async function connectLive(session, token) {
             if (current !== session) return;
             if (peer.connectionState === "disconnected") {
                 clearTimeout(session.disconnectTimer);
-                session.disconnectTimer = setTimeout(() => finish(session, "Connection lost", "Enable listening to reconnect."), 8000);
+                session.disconnectTimer = setTimeout(() => finish(session, "Connection lost", "Turn the mic on to reconnect."), 8000);
             } else if (peer.connectionState === "connected") {
                 clearTimeout(session.disconnectTimer);
             } else if (peer.connectionState === "failed") {
-                finish(session, "Connection lost", "Enable listening to reconnect.", session.returnToStandby);
+                finish(session, "Connection lost", "Turn the mic on to reconnect.", session.returnToStandby);
             }
         };
         const stream = session.output.stream;
@@ -371,12 +606,12 @@ async function connectLive(session, token) {
         events.onopen = () => {
             if (current !== session || session.phase === "ending") return;
             clearTimeout(session.timer);
-            session.gate.port.postMessage({mode: "play"});
+            session.gate.port.postMessage({mode: "play", speakers: session.speakerMatching});
             resetIdle(session);
         };
         events.onmessage = (message) => handleEvent(session, message);
         events.onclose = () => {
-            if (current === session) finish(session, "Voice connection closed", "Enable listening to start again.", session.returnToStandby);
+            if (current === session) finish(session, "Voice connection closed", "Turn the mic on to start again.", session.returnToStandby);
         };
         const offer = await peer.createOffer();
         await peer.setLocalDescription(offer);
@@ -388,27 +623,29 @@ async function connectLive(session, token) {
         if (!response.ok) throw new Error(result.detail || "OpenAI could not start the session.");
         if (current !== session) { releaseSession(result.session_key); return; }
         session.key = result.session_key;
-        session.idleTimeoutMs = (result.idle_timeout_s ?? 10) * 1000;
+        session.speakerMatching = result.speaker_matching === true;
+        session.idleTimeoutMs = (result.idle_timeout_s ?? 30) * 1000;
         await peer.setRemoteDescription({type: "answer", sdp: result.sdp});
     } catch (error) {
-        finish(session, "Couldn’t connect", error.message || "Check your network and enable listening again.");
+        finish(session, "Couldn’t connect", error.message || "Check your network, then turn the mic on to try again.");
     }
 }
 
 function end(session, rearm = false) {
     if (current !== session) return;
     if (session.phase === "ending") {
-        if (!rearm) finish(session, "Listening off", "Enable “Hey Yoda” when you’re ready.");
+        if (!rearm) finish(session, "Microphone off", micOffHint);
         return;
     }
     session.gate?.port.postMessage({mode: "off"});
     if (!rearm) session.stream?.getTracks().forEach((track) => track.stop());
     session.output?.stream.getAudioTracks().forEach((track) => { track.enabled = false; });
     if (!session.events || session.events.readyState !== "open") {
-        finish(session, "Listening off", "Enable “Hey Yoda” when you’re ready.", rearm);
+        finish(session, "Microphone off", micOffHint, rearm);
         return;
     }
     session.phase = "ending";
+    showSpeaker(null);
     session.returnToStandby = rearm;
     clearTimeout(session.timer);
     clearTimeout(session.idleTimer);
@@ -420,16 +657,35 @@ function end(session, rearm = false) {
     mute.hidden = true;
     wake.hidden = true;
     show("Closing conversation", "Microphone audio to GPT-Live has stopped.");
-    const done = () => finish(session, "Listening off", "Enable “Hey Yoda” when you’re ready.", rearm);
+    const done = () => finish(session, "Microphone off", micOffHint, rearm);
     session.timer = setTimeout(done, 2000);
     try { session.events.send(JSON.stringify({type: "session.close"})); } catch { done(); }
 }
 
-start.addEventListener("click", () => current ? end(current) : arm());
-wake.addEventListener("click", () => { if (current) end(current, true); });
+function requestStandby(session) {
+    if (!active(session)) return;
+    end(session, true);
+    if (session.context?.state === "running") chime(session.context, "standby");
+}
+
+micPower.addEventListener("click", () => {
+    const off = Boolean(micRequest);
+    try {
+        if (off) window.localStorage.setItem(micPreference, "true");
+        else window.localStorage.removeItem(micPreference);
+    } catch {}
+    notice("");
+    applyMicPreference(off);
+});
+wake.addEventListener("click", () => { if (current) requestStandby(current); });
 mute.addEventListener("click", () => {
     if (!current || !active(current)) return;
     current.muted = !current.muted;
+    if (current.speakerMatching) {
+        current.speakerTurn = null;
+        current.gate.port.postMessage({mode: "reset-speaker"});
+        showSpeaker(null);
+    }
     current.output.stream.getAudioTracks().forEach((track) => { track.enabled = !current.muted; });
     current.stream.getAudioTracks().forEach((track) => { track.enabled = !current.muted; });
     mute.setAttribute("aria-pressed", String(current.muted));
@@ -438,13 +694,32 @@ mute.addEventListener("click", () => {
 });
 
 playAudio.addEventListener("click", async () => {
-    try { await speaker.play(); playAudio.hidden = true; }
-    catch { notice("Speaker playback is blocked. Check this site's audio permission."); }
+    const session = current;
+    if (!session) return;
+    try {
+        if (session.phase === "opening") await session.context.resume();
+        else await speaker.play();
+        if (current === session) playAudio.hidden = true;
+    } catch { if (current === session) notice("Audio is blocked. Check this site's audio permission."); }
 });
 window.addEventListener("pagehide", () => {
+    pageOpen = false;
     const session = current;
     if (session) { end(session); finish(session, "Disconnected", "You left the voice session."); }
+    else releaseMicrophone();
 });
+window.addEventListener("storage", event => {
+    if (event.key === micPreference) applyMicPreference(event.newValue === "true");
+});
+if (typeof BroadcastChannel !== "undefined" && navigator.locks) {
+    const setup = new BroadcastChannel("hey-yoda-setup");
+    setup.onmessage = ({data}) => {
+        if (data !== "recording" || !micRequest || (current && !["opening", "armed"].includes(current.phase))) return;
+        if (current) finish(current, "Microphone in use", "Recording a voice profile in another tab.");
+        else releaseMicrophone();
+        startListening(); // Queue behind the setup tab and resume standby when it releases the microphone.
+    };
+}
 window.addEventListener("focus", refreshSettings);
 const linkResult = new URLSearchParams(location.search).get("spotify");
 if (linkResult) {
@@ -452,4 +727,10 @@ if (linkResult) {
         failed: "Spotify sign-in failed. Check the app settings and connect again."}[linkResult] || "");
     history.replaceState(null, "", "/");
 }
-refreshSettings();
+async function openAssistant() {
+    pageOpen = true;
+    try { micOff = window.localStorage.getItem(micPreference) === "true"; } catch {}
+    if (await refreshSettings()) startListening();
+}
+window.addEventListener("pageshow", event => { if (event.persisted) openAssistant(); });
+openAssistant();

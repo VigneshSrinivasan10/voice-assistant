@@ -245,13 +245,18 @@ class SpotifyHandler(Handler):
         # Clean up query: lowercase and remove trailing punctuation
         query_lower = query.lower().strip()
         query_lower = re.sub(r'[.!?]+$', '', query_lower)
+        if re.fullmatch(r'(?:switch|move|transfer|send)\s+(?:spotify|(?:the )?music)\s+to\s+drummer[ -]?bot', query_lower):
+            return self.spotify.transfer_playback()
+        query_lower = re.sub(r'\s+on\s+drummer[ -]?bot$', '', query_lower)
 
         # Pause/Stop
         if any(word in query_lower for word in ['pause', 'stop']):
             return self.spotify.pause_playback()
 
         # Resume
-        if 'resume' in query_lower or (('play' in query_lower or 'start' in query_lower)
+        if 'resume' in query_lower or re.fullmatch(
+                r'(?:play|start)(?:\s+(?:spotify|(?:some |the )?music|something)(?: on spotify)?)?', query_lower
+        ) or (('play' in query_lower or 'start' in query_lower)
                                        and 'music' in query_lower
                                        and not any(word in query_lower for word in ['song', 'track', 'artist', 'album', 'play '])):
             return self.spotify.resume_playback()
@@ -272,7 +277,7 @@ class SpotifyHandler(Handler):
         if 'play' in query_lower:
             # Try to extract artist intent (e.g., "play songs by Beatles", "play music by Taylor Swift")
             if 'by' in query_lower:
-                artist_match = re.search(r'play\s+(?:songs?\s+by\s+|music\s+by\s+|.*\s+by\s+)([\w\s]+)', query_lower)
+                artist_match = re.fullmatch(r'play\s+(?:songs?|music|something)\s+by\s+(.+)', query_lower)
                 if artist_match:
                     artist = artist_match.group(1).strip()
                     if artist:

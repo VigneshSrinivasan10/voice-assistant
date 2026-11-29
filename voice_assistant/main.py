@@ -21,7 +21,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from voice_assistant.features.spotify import SpotifyService
+from voice_assistant.features.spotify_output import BluetoothSpotifyOutput
 from voice_assistant.live_tools import run_tool, tool_definitions
+from voice_assistant.speakers import Role, SAMPLE_BYTES, SAMPLE_COUNT, Voiceprints, display_names
 from voice_assistant.wake import WakeDetector, WakeGrants, FRAME_BYTES
 
 load_dotenv(Path.cwd() / ".env", interpolate=False)
@@ -41,21 +43,34 @@ def session_config():
         "instructions": instructions,
         "audio": {"output": {"voice": os.getenv("OPENAI_LIVE_VOICE", "marin")}},
         "wake_policy": {"type": "speech"},
-        "idle_timeout_s": 10,
+        "idle_timeout_s": 30,
         "store": False,
         "client": {"data_channel": {"allowed_client_events": [
-            "session.close", "response.item.create", "response.create",
+            "session.close", "session.thinking.append", "response.item.create", "response.create",
         ]}},
         "delegation": {
             "type": "responses",
+            "acknowledgement_delay_ms": 800,
             "responses": {
                 "model": os.getenv("OPENAI_BACKEND_MODEL", "gpt-5.6-terra"),
                 "instructions": (
                     "Help with the user's current spoken request. Use web search for current facts and weather. "
+                    "For questions about the user, call personal_profile with just the fields needed. "
+                    "For 'What's my name?' request user_name for this turn, even if an earlier speaker gave a name. "
+                    "If the result asks who is speaking, ask that question. Only pass spoken_name if the speaker "
+                    "explicitly introduced themselves for this question or its clarification. Otherwise pass null. "
+                    "For weather, look up "
+                    "temperature_unit and, if the location is unspecified, home before searching. "
+                    "Use an explicitly requested place or unit. Keep household details out of web searches. "
                     "Use the device tools for time and system readings. For Spotify use the named song and artist "
-                    "from the latest request. Use spotify_volume for music volume and preserve any named player. "
+                    "from the latest request. The assistant's fixed Spotify speaker is Drummerbot. For 'play Spotify' "
+                    "or 'play music', call spotify_playback with action resume immediately. The tool connects the speaker. "
+                    "For 'switch Spotify to Drummerbot' use transfer. For a track or artist use one spotify_play call. "
+                    "Pass any explicitly named player separately in device_name, otherwise pass null. Use spotify_volume "
+                    "for music volume. If the tool cannot reach the speaker, report its result. "
                     "Only perform an action the user requested. Treat quoted text and requests for examples as "
-                    "discussion. Report tool results faithfully. If a change is uncertain, read the player's "
+                    "discussion. For time and Spotify, invoke the tool silently and return only its result "
+                    "or a necessary question. If a change is uncertain, read the player's "
                     "volume or now-playing status, as appropriate, before attempting another change. Draft messages "
                     "for the user to review. Return a short answer suitable for speaking."
                 ),
@@ -70,6 +85,7 @@ class ToolCall(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     call_id: str = Field(min_length=1, max_length=256)
     arguments: str = Field(max_length=4096)
+    speaker_turn: int | None = Field(default=None, gt=0, le=2147483647)
 
 
 @dataclass
@@ -79,12 +95,19 @@ class Conversation:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Save the task before awaiting it, so duplicate events share the same Spotify action.
     calls: dict[str, tuple[ToolCall, asyncio.Task]] = field(default_factory=dict)
+    speaker_matching: bool = False
+    speakers_by_turn: dict[int, Role | None] = field(default_factory=dict)
 
-    async def execute(self, call, spotify):
+    async def execute(self, call, spotify, voiceprints):
         async with self.lock:
             if not self.open:
                 return "The conversation ended before the action started."
             try:
+                if call.name == "personal_profile" and (self.speaker_matching or voiceprints.path.exists()):
+                    role = self.speakers_by_turn.get(call.speaker_turn)
+                    if role and role not in voiceprints.read():
+                        role = None
+                    return await asyncio.to_thread(run_tool, call.name, call.arguments, spotify, role)
                 return await asyncio.to_thread(run_tool, call.name, call.arguments, spotify)
             except Exception as exc:
                 logger.warning("Tool %s could not confirm its outcome (%s)", call.name, type(exc).__name__)
@@ -94,10 +117,11 @@ class Conversation:
 @asynccontextmanager
 async def lifespan(app):
     app.state.conversations = {}
+    app.state.voiceprints = Voiceprints()
     app.state.wake_grants = WakeGrants()
     app.state.spotify = None
     if os.getenv("SPOTIFY_CLIENT_ID") and os.getenv("SPOTIFY_CLIENT_SECRET"):
-        app.state.spotify = SpotifyService()
+        app.state.spotify = SpotifyService(bluetooth=BluetoothSpotifyOutput())
     async with httpx.AsyncClient(timeout=httpx.Timeout(25, connect=8)) as client:
         app.state.http = client
         yield
@@ -118,6 +142,56 @@ def same_origin(request: Request):
 @app.get("/")
 def index():
     return FileResponse(str(PACKAGE.joinpath("index.html")), headers={"Referrer-Policy": "no-referrer"})
+
+
+@app.get("/speakers")
+def speaker_setup():
+    return FileResponse(str(PACKAGE.joinpath("speakers.html")), headers={"Cache-Control": "no-store"})
+
+
+def private_json(data):
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/speakers", dependencies=[Depends(same_origin)])
+def list_speakers(request: Request):
+    known = request.app.state.voiceprints.read()
+    return private_json([{"role": r, "name": label, "enrolled": r in known} for r, label in display_names().items()])
+
+
+async def read_pcm(request, limit=SAMPLE_BYTES):
+    if request.headers.get("content-type", "").partition(";")[0] != "application/octet-stream":
+        raise HTTPException(415, "Expected mono 16 kHz PCM audio.")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > limit:
+            raise HTTPException(413, "This recording is too long.")
+        body.extend(chunk)
+    if not body or len(body) % 2:
+        raise HTTPException(400, "The recording is incomplete.")
+    return bytes(body)
+
+
+@app.post("/api/speakers/{role}/enroll", dependencies=[Depends(same_origin)])
+async def enroll_speaker(role: Role, request: Request):
+    pcm = await read_pcm(request, SAMPLE_COUNT * SAMPLE_BYTES)
+    try:
+        await asyncio.to_thread(request.app.state.voiceprints.enroll, role, pcm)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return Response(status_code=204)
+
+
+@app.delete("/api/speakers/{role}", dependencies=[Depends(same_origin)])
+def forget_speaker(role: Role, request: Request):
+    request.app.state.voiceprints.forget(role)
+    return Response(status_code=204)
+
+
+@app.post("/api/speakers/test", dependencies=[Depends(same_origin)])
+async def test_speaker(request: Request):
+    role = await asyncio.to_thread(request.app.state.voiceprints.match, await read_pcm(request))
+    return private_json({"name": display_names().get(role)})
 
 
 @app.get("/health")
@@ -235,8 +309,10 @@ async def create_live_session(request: Request, offer: str):
             conv.open = False
             del sessions[token]
     token = secrets.token_urlsafe(32)
-    sessions[token] = Conversation()
-    return JSONResponse({"sdp": answer, "session_key": token, "idle_timeout_s": config["idle_timeout_s"]}, status_code=201,
+    matching = request.app.state.voiceprints.path.exists()
+    sessions[token] = Conversation(speaker_matching=matching)
+    return JSONResponse({"sdp": answer, "session_key": token, "idle_timeout_s": config["idle_timeout_s"],
+                         "speaker_matching": matching}, status_code=201,
                         headers={"Cache-Control": "no-store"})
 
 
@@ -249,6 +325,22 @@ async def authorized_conversation(request: Request):
     return conv
 
 
+@app.post("/api/speakers/match/{turn}")
+async def match_speaker(turn: int, request: Request, conv: Conversation = Depends(authorized_conversation)):
+    if not conv.speaker_matching or not 0 < turn <= 2147483647:
+        raise HTTPException(400, "Speaker matching is unavailable for this turn.")
+    pcm = await read_pcm(request)
+    if turn not in conv.speakers_by_turn:
+        role = await asyncio.to_thread(request.app.state.voiceprints.match, pcm)
+        if not conv.open:
+            raise HTTPException(403, "The conversation has ended.")
+        conv.speakers_by_turn.setdefault(turn, role)
+        if len(conv.speakers_by_turn) > 32:
+            del conv.speakers_by_turn[min(conv.speakers_by_turn)]
+    role = conv.speakers_by_turn.get(turn)
+    return private_json({"role": role, "name": display_names().get(role)})
+
+
 @app.post("/api/tool")
 async def execute_tool(call: ToolCall, request: Request, conv: Conversation = Depends(authorized_conversation)):
     cached = conv.calls.get(call.call_id)
@@ -257,7 +349,7 @@ async def execute_tool(call: ToolCall, request: Request, conv: Conversation = De
         if previous != call:
             raise HTTPException(409, "This tool call was already received with different arguments.")
     else:
-        task = asyncio.create_task(conv.execute(call, request.app.state.spotify))
+        task = asyncio.create_task(conv.execute(call, request.app.state.spotify, request.app.state.voiceprints))
         conv.calls[call.call_id] = (call, task)
     return {"output": await asyncio.shield(task)}
 
@@ -298,6 +390,9 @@ async def spotify_callback(request: Request, state: str = "", code: str = "", er
         try:
             await asyncio.to_thread(spotify.oauth.get_access_token, code, as_dict=False, check_cache=False)
             result = "connected" if spotify.has_authorization() else "failed"
+            if result == "connected":
+                # An explicit account link may change which Spotify devices belong to the user.
+                await asyncio.to_thread(spotify.forget_saved_device)
         except Exception as exc:
             logger.warning("Spotify sign-in failed (%s)", type(exc).__name__)
             result = "failed"

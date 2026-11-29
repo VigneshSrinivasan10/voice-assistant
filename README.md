@@ -6,26 +6,37 @@ Have a full-duplex conversation with OpenAI GPT-Live in your browser. You can in
 
 1. From this repo, set `OPENAI_API_KEY` in the ignored `.env` file or in your shell. For a new checkout, copy `.env.example` to `.env` first. Use an OpenAI project key with access to GPT-Live and API billing. ChatGPT Pro and API billing are managed separately. [OpenAI billing](https://help.openai.com/en/articles/9039756-managing-billing-for-chatgpt-and-the-api-platform)
 2. Run `./start-assistant.sh`. The launcher uses `uv` to install the Python dependencies. Alternatively, create a virtual environment, run `pip install -e .`, and run `assistant` from the repo root.
-3. Open the loopback address printed in the terminal. Choose **Enable “Hey Yoda”** and allow microphone access. Say **“Hey Yoda”**. The local chime means you can speak, even while GPT-Live connects. Try “What time is it?” and then a follow-up.
+3. Open the loopback address printed in the terminal and allow microphone access if prompted. The page starts listening locally as soon as it has permission. Say **“Hey Yoda”**, then speak after the chime. Try “What time is it?” and then a follow-up.
 
 During standby, 20 ms microphone packets travel over loopback to a detector that recognizes one phrase. Standby uses zero OpenAI requests or credits. The server grants one GPT-Live session per detection. The browser starts buffering audio for that call only after the local match. Keep the tab open and the computer awake for hands-free use.
 
-Say **“Stop listening”** to close the GPT-Live call and resume local wake listening. **“Go back to standby”**, **“Yoda, go to sleep”**, and the **Back to standby** button do the same. After 10 seconds of conversation inactivity the app returns to standby automatically. Say **“Hey Yoda”** to start a fresh call. Choose **Turn mic off** to release the microphone completely. The bundled model and its source credits are in the [wake model directory](voice_assistant/wake_model/README.md).
+Say **“Stop listening”** to close the GPT-Live call and resume local wake listening. A short falling chime confirms the command. **“Go back to standby”**, **“Yoda, go to sleep”**, and the **Back to standby** button do the same. After 30 seconds of conversation inactivity the app returns to standby automatically. Say **“Hey Yoda”** to start a fresh call. **Turn mic off** releases the microphone. The browser remembers that choice until you select **Turn mic on**. The bundled model and its source credits are in the [wake model directory](voice_assistant/wake_model/README.md).
 
 A new checkout uses [port 7860](http://127.0.0.1:7860). When a Spotify callback is already configured, the launcher uses its port so account linking works with the registered address. Set `PORT` to override it. All entry points bind to this device.
+
+## Recognize household voices
+
+Open **Voice profiles** in the assistant. Choose a person and let them record three five-second samples in their normal voice, using the microphone they will use for conversations. Choose **Test a voice** and say a different sentence to check the match. Repeat for the other people. **Forget this voice** removes the selected voiceprint.
+
+For the child profile, choose **Ask & record**. The page plays a short question from this computer and sounds a chime. The child can answer in their own words, in any language. Each tap records one answer. To ask the question yourself, turn off **Play the question aloud**, ask it, then press **Record answer**.
+
+After “Hey Yoda”, the local matcher uses the spoken request to identify who is talking. Take turns with a short pause between speakers. Try asking “What’s my name?” and then have the next person ask the same question. If the match is uncertain, the assistant asks who is speaking when it needs a personal detail. Shared requests such as music and weather work for everyone.
+
+Enrollment and testing work entirely on this computer. The only saved biometric data is a voiceprint per enrolled person in the owner-readable, Git-ignored `.voiceprints.json` file. During a live call, GPT-Live receives the usual conversation audio, an anonymous label when the speaker changes, and any personal fields needed to answer a profile question. Standby runs only the wake detector. [Speaker model and credits](voice_assistant/speaker_model/README.md)
 
 ## Things to try
 
 - “Tell me about Osaka.” Then interrupt with “Actually, just the food.”
 - “Play Here Comes the Sun by the Beatles on Spotify.” Then “Pause the music” or “What’s playing?”
-- “Set Drummerbot to 15% volume” targets that speaker. “Turn the music down” lowers the active Spotify player by five percentage points.
+- “Play Spotify” connects to Drummerbot and resumes music there. “Switch Spotify to Drummerbot” moves the current session and preserves its play or pause state.
+- “Set the music to 15% volume” controls music on Drummerbot. “Turn the music down” lowers it by five percentage points.
 - “What time is it here?” or “How much memory am I using?”
 - “Will it rain tomorrow in Berlin?” The assistant can use OpenAI-hosted web search for current information.
 - “Help me reply to ‘Can we move the meeting?’” The assistant can draft a reply aloud. You handle delivery.
 
 ## Connect Spotify
 
-Select **Connect Spotify**, sign in, and approve playback access. Open a Spotify player on the device you want to hear. Spotify requires Premium for playback control. With an existing app, its registered redirect URI must match `SPOTIFY_REDIRECT_URI` exactly. The callback is served by this assistant at `http://127.0.0.1:<port>/callback`. The server keeps the OAuth token in the repo’s private, ignored `.spotify_cache`. [Spotify setup](SPOTIFY_SETUP.md) · [Spotify playback requirements](https://developer.spotify.com/documentation/web-api/reference/start-a-users-playback)
+Select **Connect Spotify**, sign in, and approve playback access. The music output is Drummerbot, the Google Home. The assistant remembers its Wi-Fi player ID across restarts and tries Spotify Connect first on each play request. Bluetooth is the fallback through the signed-in Linux Spotify desktop app. Spotify requires Premium for playback control. With an existing app, its registered redirect URI must match `SPOTIFY_REDIRECT_URI` exactly. The server keeps the OAuth token in the repo’s private, ignored `.spotify_cache`. [Spotify setup](SPOTIFY_SETUP.md) · [Spotify playback requirements](https://developer.spotify.com/documentation/web-api/reference/start-a-users-playback)
 
 ## Customize
 
@@ -37,6 +48,8 @@ Select **Connect Spotify**, sign in, and approve playback access. Open a Spotify
 | `VOICE_PREFERENCES` | Personal speaking preferences appended to the prompt | Empty |
 
 Restart the server after editing `.env`. Edit the [voice instructions](voice_assistant/voice_instructions.md) to change how the assistant handles pauses, backchannels, corrections, and spoken confirmations. The [tool contracts and executor](voice_assistant/live_tools.py) define the actions it can take.
+
+The optional `.voice-profile.json` in the repo root holds private personal details and weather preferences. Git ignores this file. During a conversation the assistant can retrieve individual fields, such as `home` and `temperature_unit` for a local forecast. OpenAI receives the fields returned by that lookup.
 
 GPT-Live maintains context within each call. A new call starts fresh. Captions stay in the current tab until you start another call or reload the page. The app does not save recordings or transcripts to disk. GPT-Live sessions use duration-based API billing, and delegated reasoning and hosted tools can incur additional charges. [GPT-Live sessions](https://developers.openai.com/api/docs/guides/live-conversations) · [GPT-Live billing](https://developers.openai.com/api/docs/guides/live)
 

@@ -3,10 +3,27 @@ Unit tests for Spotify integration.
 
 Run with: pytest tests/test_spotify.py -v
 """
+import json
+from pathlib import Path
+
 import pytest
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, patch
+from spotipy.exceptions import SpotifyException
 from voice_assistant.features.spotify import SpotifyService
+from voice_assistant.features.spotify_output import OutputUnavailable
 from voice_assistant.routing import SpotifyHandler
+
+
+@pytest.fixture
+def player(tmp_path):
+    service = SpotifyService("test", "test", cache_path=tmp_path / "cache")
+    service.sp = Mock()
+    service.sp.devices.return_value = {"devices": [
+        {"id": "other", "name": "Kitchen", "is_active": False},
+        {"id": "home", "name": "Drummerbot", "is_active": True},
+    ]}
+    service.sp.current_playback.return_value = None
+    return service
 
 
 class TestSpotifyService:
@@ -70,12 +87,12 @@ class TestSpotifyService:
 
     @patch('voice_assistant.features.spotify.spotipy.Spotify')
     @patch('voice_assistant.features.spotify.SpotifyOAuth')
-    def test_play_track_success(self, mock_oauth, mock_spotify):
+    def test_play_track_success(self, mock_oauth, mock_spotify, tmp_path):
         """Test playing a track successfully."""
-        service = SpotifyService(client_id="test", client_secret="test")
+        service = SpotifyService(client_id="test", client_secret="test", cache_path=tmp_path / "cache")
 
         # Mock devices and search
-        service.sp.devices = Mock(return_value={'devices': [{'id': 'device123'}]})
+        service.sp.devices = Mock(return_value={'devices': [{'id': 'device123', 'name': 'Drummerbot'}]})
         service.sp.search = Mock(return_value={
             'tracks': {
                 'items': [{
@@ -92,85 +109,43 @@ class TestSpotifyService:
         response = service.play_track("test song")
 
         assert "Now playing Test Song by Test Artist" in response
-        service.sp.start_playback.assert_called_once()
+        service.sp.start_playback.assert_called_once_with(device_id='device123', uris=['spotify:track:123'])
 
     @patch('voice_assistant.features.spotify.spotipy.Spotify')
     @patch('voice_assistant.features.spotify.SpotifyOAuth')
-    def test_play_track_no_devices(self, mock_oauth, mock_spotify):
+    def test_play_track_no_devices(self, mock_oauth, mock_spotify, tmp_path):
         """Test playing when no devices are available."""
-        service = SpotifyService(client_id="test", client_secret="test")
+        service = SpotifyService(client_id="test", client_secret="test", cache_path=tmp_path / "cache")
 
         service.sp.devices = Mock(return_value={'devices': []})
 
         response = service.play_track("test song")
 
-        assert "No active Spotify devices found" in response
+        assert "can't see Drummerbot" in response
+        service.sp.start_playback.assert_not_called()
 
-    @patch('voice_assistant.features.spotify.spotipy.Spotify')
-    @patch('voice_assistant.features.spotify.SpotifyOAuth')
-    def test_pause_playback(self, mock_oauth, mock_spotify):
-        """Test pausing playback."""
-        service = SpotifyService(client_id="test", client_secret="test")
-        service.sp.pause_playback = Mock()
+    @pytest.mark.parametrize("method,api,reply", [
+        ("pause_playback", "pause_playback", "Paused playback"),
+        ("resume_playback", "start_playback", "Playing Spotify"),
+        ("next_track", "next_track", "Skipped to next track"),
+        ("previous_track", "previous_track", "Playing previous track"),
+    ])
+    def test_playback_control(self, player, method, api, reply):
+        assert getattr(player, method)() == f"{reply} on Drummerbot."
+        getattr(player.sp, api).assert_called_once_with(device_id="home")
 
-        response = service.pause_playback()
-
-        assert "Paused playback" in response
-        service.sp.pause_playback.assert_called_once()
-
-    @patch('voice_assistant.features.spotify.spotipy.Spotify')
-    @patch('voice_assistant.features.spotify.SpotifyOAuth')
-    def test_resume_playback(self, mock_oauth, mock_spotify):
-        """Test resuming playback."""
-        service = SpotifyService(client_id="test", client_secret="test")
-        service.sp.start_playback = Mock()
-
-        response = service.resume_playback()
-
-        assert "Resumed playback" in response
-        service.sp.start_playback.assert_called_once()
-
-    @patch('voice_assistant.features.spotify.spotipy.Spotify')
-    @patch('voice_assistant.features.spotify.SpotifyOAuth')
-    def test_next_track(self, mock_oauth, mock_spotify):
-        """Test skipping to next track."""
-        service = SpotifyService(client_id="test", client_secret="test")
-        service.sp.next_track = Mock()
-
-        response = service.next_track()
-
-        assert "Skipped to next track" in response
-        service.sp.next_track.assert_called_once()
-
-    @patch('voice_assistant.features.spotify.spotipy.Spotify')
-    @patch('voice_assistant.features.spotify.SpotifyOAuth')
-    def test_previous_track(self, mock_oauth, mock_spotify):
-        """Test going to previous track."""
-        service = SpotifyService(client_id="test", client_secret="test")
-        service.sp.previous_track = Mock()
-
-        response = service.previous_track()
-
-        assert "Playing previous track" in response
-        service.sp.previous_track.assert_called_once()
-
-    @patch('voice_assistant.features.spotify.spotipy.Spotify')
-    @patch('voice_assistant.features.spotify.SpotifyOAuth')
-    def test_get_now_playing(self, mock_oauth, mock_spotify):
-        """Test getting current playback info."""
-        service = SpotifyService(client_id="test", client_secret="test")
-
-        service.sp.current_playback = Mock(return_value={
+    def test_get_now_playing(self, player):
+        player.sp.current_playback.return_value = {
+            'device': {'id': 'home'},
             'item': {
                 'name': 'Current Song',
                 'artists': [{'name': 'Current Artist'}]
             },
             'is_playing': True
-        })
-
-        response = service.get_now_playing()
-
-        assert "playing: Current Song by Current Artist" in response
+        }
+        assert player.get_now_playing() == "Current Song by Current Artist is playing on Drummerbot."
+        player.sp.current_playback.return_value['device']['id'] = 'other'
+        assert player.get_now_playing() == "Nothing is currently playing on Drummerbot."
 
 
 @pytest.fixture
@@ -188,7 +163,7 @@ def volume_player(tmp_path):
     ("decrease", None, 12, 7), ("increase", None, 0, 5),
     ("increase", 10, 98, 100), ("decrease", 10, 2, 0), ("set", 0, None, 0),
 ])
-def test_volume_targets_active_player(volume_player, action, amount, current, wanted):
+def test_volume_targets_drummerbot(volume_player, action, amount, current, wanted):
     volume_player.sp.devices.return_value["devices"][1]["volume_percent"] = current
     reply = volume_player.control_volume(action, amount)
     assert reply == f"Set volume to {wanted}% on Drummerbot."
@@ -203,7 +178,6 @@ def test_volume_reads_and_noop_leave_player_alone(volume_player):
 
 
 @pytest.mark.parametrize("update,action,expected", [
-    ({"is_active": False}, "decrease", "Choose a player"),
     ({"supports_volume": False}, "set", "own volume control"),
     ({"is_restricted": True}, "increase", "own volume control"),
     ({"id": None}, "set", "own volume control"),
@@ -217,10 +191,131 @@ def test_unavailable_volume_on_active_player(volume_player, update, action, expe
 
 
 def test_missing_or_ambiguous_volume_target_keeps_other_player_alone(volume_player):
-    assert "can't see a player" in volume_player.control_volume("set", 15, "Office")
+    assert "This assistant plays Spotify on Drummerbot." == volume_player.control_volume("set", 15, "Office")
     volume_player.sp.devices.return_value["devices"].append({"id": "another", "name": "Drummer Bot"})
     assert "Several Spotify players" in volume_player.control_volume("set", 15, "drummerbot")
     volume_player.sp.volume.assert_not_called()
+
+
+@pytest.fixture
+def desktop_player(player, monkeypatch):
+    monkeypatch.setattr("voice_assistant.features.spotify.socket.gethostname", lambda: "This-PC")
+    monkeypatch.setattr("voice_assistant.features.spotify.time.sleep", lambda _: None)
+    player.bluetooth = Mock(spec=["prepare"])
+    player.sp.devices.return_value = {"devices": [
+        {"id": "other", "name": "Another-PC", "type": "Computer", "is_active": True},
+        {"id": "pc", "name": "This-PC", "type": "Computer", "is_active": False},
+    ]}
+    return player
+
+
+def test_each_play_checks_connect_before_bluetooth(desktop_player):
+    p = desktop_player
+    assert p.resume_playback() == "Playing Spotify on Drummerbot over Bluetooth."
+    p.bluetooth.prepare.assert_called_once_with(connect=True)
+    p.sp.transfer_playback.assert_called_once_with("pc", force_play=True)
+    assert not Path(p.cache_path + ".device.json").exists()
+    p.sp.devices.return_value["devices"].append({"id": "home", "name": "Drummer Bot", "is_active": False})
+    assert p.resume_playback() == "Playing Spotify on Drummerbot."
+    assert p.bluetooth.prepare.call_count == 1
+    p.sp.transfer_playback.assert_called_with("home", force_play=True)
+
+
+def test_current_connect_session_can_be_missing_from_picker(desktop_player):
+    p = desktop_player
+    p.sp.current_playback.return_value = {"device": {"id": "home", "name": "Drummerbot"}}
+    assert p.resume_playback() == "Playing Spotify on Drummerbot."
+    p.sp.start_playback.assert_called_once_with(device_id="home")
+    p.bluetooth.prepare.assert_not_called()
+
+
+def test_a_fresh_assistant_uses_the_private_cast_id_when_spotify_omits_the_speaker(desktop_player):
+    p = desktop_player
+    devices = p.sp.devices.return_value["devices"]
+    devices.append({"id": "cast-1", "name": "Drummer Bot", "type": "CastAudio", "is_active": True})
+    assert p.transfer_playback() == "Spotify is on Drummerbot."
+    path = Path(p.cache_path + ".device.json")
+    assert json.loads(path.read_text()) == {"name": "Drummerbot", "id": "cast-1"}
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    devices.pop()
+    restarted = SpotifyService("test", "test", cache_path=p.cache_path, bluetooth=p.bluetooth)
+    restarted.sp = p.sp
+    assert restarted.resume_playback() == "Playing Spotify on Drummerbot."
+    p.sp.transfer_playback.assert_called_once_with("cast-1", force_play=True)
+    p.bluetooth.prepare.assert_not_called()
+
+
+def test_offline_bluetooth_fallback_preserves_saved_cast_for_next_play(desktop_player):
+    p = desktop_player
+    devices = p.sp.devices.return_value["devices"]
+    devices.append({"id": "home", "name": "Drummerbot", "is_active": True})
+    assert p.transfer_playback() == "Spotify is on Drummerbot."
+    devices.pop()
+    p.sp.transfer_playback.side_effect = [SpotifyException(404, -1, "Device not found"), None]
+    assert p.resume_playback() == "Playing Spotify on Drummerbot over Bluetooth."
+    assert [call.args for call in p.sp.transfer_playback.call_args_list] == [("home",), ("pc",)]
+    p.bluetooth.prepare.assert_called_once_with(connect=True)
+    p.sp.transfer_playback.side_effect = None
+    assert p.resume_playback() == "Playing Spotify on Drummerbot."
+    p.sp.transfer_playback.assert_called_with("home", force_play=True)
+    p.bluetooth.prepare.assert_called_once()
+
+
+def test_reassigned_id_is_forgotten_and_a_new_named_cast_replaces_it(desktop_player):
+    p = desktop_player
+    devices = p.sp.devices.return_value["devices"]
+    devices.append({"id": "old", "name": "Drummerbot", "is_active": True})
+    assert p.transfer_playback() == "Spotify is on Drummerbot."
+    path = Path(p.cache_path + ".device.json")
+    devices[-1]["name"] = "Other Room"
+    p.sp.current_playback.return_value = {"device": {"id": "old", "name": "Drummerbot"}}
+    assert p.resume_playback() == "Playing Spotify on Drummerbot over Bluetooth."
+    assert not path.exists()
+    p.sp.transfer_playback.assert_called_once_with("pc", force_play=True)
+
+    devices.append({"id": "new", "name": "Drummerbot", "is_active": True})
+    path.write_text("{broken")
+    assert p.transfer_playback() == "Spotify is on Drummerbot."
+    assert json.loads(path.read_text())["id"] == "new"
+
+
+@pytest.mark.parametrize("status,message", [(429, "Rate limited"), (404, "Track unavailable"), (503, "Unavailable")])
+def test_uncertain_connect_failure_keeps_bluetooth_idle(desktop_player, status, message):
+    p = desktop_player
+    p.sp.devices.return_value["devices"].append({"id": "home", "name": "Drummerbot", "is_active": True})
+    p.sp.start_playback.side_effect = SpotifyException(status, -1, message)
+    with pytest.raises(SpotifyException):
+        p.resume_playback()
+    p.sp.start_playback.assert_called_once_with(device_id="home")
+    p.bluetooth.prepare.assert_not_called()
+
+
+def test_unreachable_speaker_cannot_play_on_another_device(desktop_player):
+    p = desktop_player
+    p.bluetooth.prepare.side_effect = OutputUnavailable("Drummerbot is disconnected.")
+    assert "disconnected" in p.resume_playback()
+    p.bluetooth.prepare.assert_called_once_with(connect=True)
+    p.sp.transfer_playback.assert_not_called()
+    p.sp.start_playback.assert_not_called()
+
+
+def test_fallback_needs_a_unique_matching_desktop(desktop_player):
+    p = desktop_player
+    p.sp.devices.return_value["devices"][1]["type"] = "Smartphone"
+    assert "Open this account" in p.resume_playback()
+    p.sp.transfer_playback.assert_not_called()
+
+
+def test_commands_follow_playing_bluetooth_when_direct_speaker_is_idle(desktop_player):
+    p = desktop_player
+    p.sp.devices.return_value["devices"] = [
+        {"id": "pc", "name": "This-PC", "type": "Computer", "is_active": True},
+        {"id": "home", "name": "Drummerbot", "is_active": False},
+    ]
+    assert p.pause_playback() == "Paused playback on Drummerbot."
+    p.bluetooth.prepare.assert_called_once_with(connect=False)
+    p.sp.pause_playback.assert_called_once_with(device_id="pc")
 
 
 class TestSpotifyHandler:
@@ -291,6 +386,13 @@ class TestSpotifyHandler:
 
         mock_service.play_track.assert_called_once()
 
+    @pytest.mark.parametrize("request_text", ["play Spotify", "play some music on Drummer Bot", "play something on Spotify"])
+    def test_plain_play_resumes(self, request_text):
+        service = Mock()
+        SpotifyHandler(service).process(request_text)
+        service.resume_playback.assert_called_once_with()
+        service.play_track.assert_not_called()
+
     def test_process_next_track(self):
         """Test processing next track command."""
         mock_service = Mock()
@@ -320,16 +422,16 @@ class TestSpotifyIntegration:
 
     @patch('voice_assistant.features.spotify.spotipy.Spotify')
     @patch('voice_assistant.features.spotify.SpotifyOAuth')
-    def test_end_to_end_play_command(self, mock_oauth, mock_spotify):
+    def test_end_to_end_play_command(self, mock_oauth, mock_spotify, tmp_path):
         """Test complete flow from query to playback."""
         from voice_assistant.routing import HandlerRegistry
 
         # Create service and handler
-        service = SpotifyService(client_id="test", client_secret="test")
+        service = SpotifyService(client_id="test", client_secret="test", cache_path=tmp_path / "cache")
         handler = SpotifyHandler(service, priority=9)
 
         # Mock the Spotify API responses
-        service.sp.devices = Mock(return_value={'devices': [{'id': 'device123'}]})
+        service.sp.devices = Mock(return_value={'devices': [{'id': 'device123', 'name': 'Drummerbot'}]})
         service.sp.search = Mock(return_value={
             'tracks': {
                 'items': [{

@@ -12,8 +12,15 @@ dist/
 .env
 .env.template
 
+# Private voice assistant profile
+/.voice-profile.json
+/.voiceprints.json
+/.voiceprints-*.tmp
+
 # Spotify cache
 .spotify_cache
+.spotify_cache.device.json
+.spotify_cache.*.tmp
 
 # Model files
 voice_assistant/models/

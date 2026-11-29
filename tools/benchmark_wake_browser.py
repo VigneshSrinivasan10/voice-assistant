@@ -69,9 +69,8 @@ async def measure(url, limit):
             await page.route("**/api/session", lambda route: route.fulfill(
                 status=503, content_type="application/json", body='{"detail":"Local benchmark complete."}',
             ))
-            await page.goto(url)
             for path in paths:
-                await page.locator("#start").click()
+                await page.goto(url)
                 await page.get_by_role("heading", name="Listening for “Hey Yoda”").wait_for(timeout=10000)
                 await page.wait_for_timeout(600)
                 await page.evaluate("data => bench.play(data)", base64.b64encode(path.read_bytes()).decode())
@@ -79,7 +78,6 @@ async def measure(url, limit):
                 delay = await page.evaluate("bench.detected === null ? null : bench.detected - bench.end")
                 if delay is None:
                     print(f"Missed {path.name}")
-                    await page.locator("#start").click()
                 else:
                     results.append(delay)
                     await page.get_by_role("heading", name="Couldn’t connect").wait_for(timeout=10000)

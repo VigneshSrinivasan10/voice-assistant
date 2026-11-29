@@ -5,6 +5,59 @@ import vm from "node:vm";
 
 const script = readFileSync(new URL("../voice_assistant/static/assistant.js", import.meta.url), "utf8");
 
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+async function openWithPendingPermission(preferences) {
+    const elements = new Map();
+    const document = {
+        getElementById(id) {
+            if (!elements.has(id)) elements.set(id, Object.assign(new EventTarget(), {
+                dataset: {}, firstChild: {}, classList: {toggle() {}}, pause() {},
+            }));
+            return elements.get(id);
+        },
+        querySelector: () => ({dataset: {}}),
+    };
+    const window = Object.assign(new EventTarget(), {
+        AudioWorkletNode: class {}, RTCPeerConnection: class {},
+        localStorage: {
+            getItem: key => preferences.get(key), setItem: (key, value) => preferences.set(key, value),
+            removeItem: key => preferences.delete(key),
+        },
+    });
+    const requests = [];
+    const microphone = [];
+    const navigator = {mediaDevices: {getUserMedia: () => new Promise(resolve => microphone.push(resolve))}};
+    const fetch = async path => {
+        requests.push(path);
+        return {ok: true, json: async () => ({configured: true, spotify: "unlinked"})};
+    };
+    vm.runInNewContext(script, {document, window, navigator, location: {search: ""}, fetch, URLSearchParams,
+        AbortController, clearTimeout, setTimeout});
+    await settle();
+    return {mic: elements.get("mic-power"), state: elements.get("state"), microphone, requests};
+}
+
+test("opening requests local microphone permission automatically and honours a manual off across reloads", async () => {
+    const preferences = new Map();
+    const first = await openWithPendingPermission(preferences);
+    assert.equal(first.microphone.length, 1);
+    assert.equal(first.state.textContent, "Opening microphone");
+    first.mic.dispatchEvent(new Event("click"));
+    let stopped = false;
+    first.microphone[0]({getTracks: () => [{stop() { stopped = true; }}]});
+    await settle();
+    assert.equal(stopped, true);
+    assert.deepEqual(first.requests, ["/status"]);
+
+    const reopened = await openWithPendingPermission(preferences);
+    assert.equal(reopened.state.textContent, "Microphone off");
+    assert.equal(reopened.microphone.length, 0);
+    reopened.mic.dispatchEvent(new Event("click"));
+    assert.equal(reopened.microphone.length, 1);
+    assert.deepEqual(reopened.requests, ["/status"]);
+});
+
 function call(t) {
     t.mock.timers.enable({apis: ["setTimeout"]});
     const element = () => ({dataset: {}, textContent: "", muted: false, addEventListener() {}, append() {}, insertBefore() {}});
@@ -18,23 +71,42 @@ function call(t) {
         createElement: element,
     };
     const events = [];
+    const messages = [];
+    const tones = [];
     const gate = [];
     const outgoing = {enabled: true};
     const session = {
-        phase: "active", idleTimeoutMs: 10000, groups: [], seen: new Set(), batches: new Map(),
-        events: {readyState: "open", send: msg => events.push(JSON.parse(msg).type)},
+        phase: "active", idleTimeoutMs: 30_000, groups: [], seen: new Set(), batches: new Map(), work: Promise.resolve(),
+        events: {readyState: "open", send: msg => {
+            const message = JSON.parse(msg);
+            messages.push(message);
+            events.push(message.type);
+        }},
         gate: {port: {postMessage: msg => gate.push(msg.mode)}},
         output: {stream: {getAudioTracks: () => [outgoing]}},
+        context: {
+            state: "running", currentTime: 0,
+            createOscillator() {
+                const notes = [];
+                return {frequency: {setValueAtTime: v => notes.push(v), exponentialRampToValueAtTime: v => notes.push(v)},
+                    connect: node => node, start: () => tones.push({notes, micSending: outgoing.enabled}), stop() {}};
+            },
+            createGain: () => ({gain: {setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {}},
+                connect() {}}),
+        },
     };
-    const app = vm.createContext({document, window: {addEventListener() {}}, location: {search: ""},
+    let now = 0;
+    const app = vm.createContext({document, window: {addEventListener() {}}, location: {search: ""}, performance: {now: () => now},
         URLSearchParams, setTimeout, clearTimeout, fetch: () => new Promise(() => {}), session});
     vm.runInContext(script, app);
     vm.runInContext("current = session; resetIdle(session);", app);
-    const caption = (delta, start, end, role = "input", id) => {
-        app.message = {data: JSON.stringify({type: `session.${role}_transcript.delta`,
-            delta, start_ms: start, end_ms: end, event_id: id})};
+    const receive = event => {
+        app.message = {data: JSON.stringify(event)};
         vm.runInContext("handleEvent(session, message);", app);
     };
+    const caption = (delta, start, end, role = "input", id) => receive({
+        type: `session.${role}_transcript.delta`, delta, start_ms: start, end_ms: end, event_id: id,
+    });
     const verifyClosed = () => {
         assert.deepEqual(events, ["session.close"]);
         assert.deepEqual(gate, ["off"]);
@@ -42,17 +114,121 @@ function call(t) {
         assert.equal(document.getElementById("speaker").muted, true);
         assert.equal(session.returnToStandby, true);
     };
-    return {caption, events, speaker: document.getElementById("speaker"), tick: ms => t.mock.timers.tick(ms), verifyClosed};
+    return {app, session, caption, events, messages, receive, tones, speaker: document.getElementById("speaker"),
+        tick: ms => { now += ms; t.mock.timers.tick(ms); }, verifyClosed};
 }
 
-test("ten seconds of inactivity closes cloud audio and requests local standby", t => {
+test("delegation cancels the automatic acknowledgement exactly once without sending speech", t => {
     const c = call(t);
-    c.tick(6000);
+    const delegation = {type: "session.delegation.created", delegation: {target: "responses", id: "test-clock"}};
+    c.receive(delegation);
+    c.receive(delegation);
+    assert.deepEqual(c.messages, [{type: "session.thinking.append", event_id: "quiet-test-clock",
+        delegation_id: null, content: ""}]);
+});
+
+test("a profile lookup withholds speculative speech until its final backend response", t => {
+    const c = call(t);
+    c.caption("What is my name?", 0, 700);
+    assert.equal(c.speaker.muted, true);
+    c.receive({type: "session.delegation.created", delegation: {id: "profile"}});
+    const backend = (type, id, item) => c.receive({type: "response.event", delegation_id: "profile",
+        event: {type, response: {id}, item}});
+    backend("response.created", "first");
+    backend("response.output_item.done", "first", {type: "function_call", name: "personal_profile", call_id: "read"});
+    backend("response.completed", "first");
+    assert.equal(c.speaker.muted, true);
+    backend("response.created", "second");
+    backend("response.completed", "second");
+    assert.equal(c.speaker.muted, false);
+});
+
+test("a delayed match stays with its own lookup when a second person starts talking", async t => {
+    const c = call(t);
+    Object.assign(c.session, {speakerMatching: true, key: "local-session", abort: new AbortController(), delegationTurns: new Map()});
+    const requests = [];
+    let finishFirstMatch;
+    c.app.fetch = async (path, opts) => {
+        if (path.endsWith("/match/1")) await new Promise(resolve => { finishFirstMatch = resolve; });
+        if (path.startsWith("/api/speakers/")) {
+            const role = path.endsWith("/1") ? "owner" : "partner";
+            return {ok: true, json: async () => ({role, name: "Private " + role})};
+        }
+        requests.push(JSON.parse(opts.body));
+        return {ok: true, json: async () => ({output: "completed"})};
+    };
+    const audio = (kind, turn) => {
+        c.app.sample = {kind: "speaker-" + kind, turn, pcm: new ArrayBuffer(640)};
+        return vm.runInContext("speakerEvent(session, sample)", c.app);
+    };
+    const lookup = id => {
+        c.receive({type: "session.delegation.created", delegation: {id}});
+        const backend = (type, item) => c.receive({type: "response.event", delegation_id: id,
+            event: {type, response: {id}, item}});
+        backend("response.created");
+        backend("response.output_item.done", {type: "function_call", name: "personal_profile", call_id: id, arguments: "{}"});
+        backend("response.completed");
+    };
+    await audio("start", 1);
+    c.tick(700);
+    const pending = audio("clip", 1);
+    await audio("end", 1);
+    lookup("first");
+    await audio("start", 2);
+    c.tick(650);
+    await audio("clip", 2);
+    await audio("end", 2);
+    lookup("second");
+    finishFirstMatch();
+    await pending;
+    await c.session.work;
+    assert.deepEqual(requests.map(r => [r.call_id, r.speaker_turn]), [["first", 1], ["second", 2]]);
+    assert.equal(c.app.document.getElementById("current-speaker").textContent, "Speaking · Private partner");
+    const hints = c.messages.filter(m => m.event_id?.startsWith("speaker-"));
+    assert.equal(hints.length, 1);
+    assert.match(hints[0].content, /speaker B/);
+    assert.doesNotMatch(hints[0].content, /Private|partner/);
+    lookup("without-new-speech");
+    await c.session.work;
+    assert.equal(requests.at(-1).speaker_turn, undefined);
+});
+
+test("thirty seconds of inactivity closes cloud audio and requests local standby", t => {
+    const c = call(t);
+    c.tick(20_000);
     assert.deepEqual(c.events, []);
-    c.caption("I am still here.", 6000, 6200, "output");
-    c.tick(9999);
+    c.caption("I am still here.", 20_000, 20_200, "output");
+    c.tick(29_999);
     assert.deepEqual(c.events, []);
     c.tick(1);
+    c.verifyClosed();
+    assert.deepEqual(c.tones, []);
+});
+
+test("a Spotify reconnect can finish before the thirty-second idle countdown begins", async t => {
+    const c = call(t);
+    c.session.abort = new AbortController();
+    let connected;
+    c.app.fetch = () => new Promise(resolve => { connected = resolve; });
+    c.app.tool = {name: "spotify_playback", arguments: '{"action":"resume","device_name":null}', call_id: "music"};
+    const pending = vm.runInContext("submitToolBatch(session, [tool])", c.app);
+    c.tick(32_000);
+    assert.equal(c.session.phase, "active");
+    connected({ok: true, json: async () => ({output: "Playing Spotify on Drummerbot."})});
+    await pending;
+    assert.ok(c.messages.some(m => m.item?.call_id === "music"));
+    c.tick(29_999);
+    assert.equal(c.session.phase, "active");
+    c.tick(1);
+    assert.equal(c.session.phase, "ending");
+});
+
+test("stop listening still closes the microphone during Spotify setup", t => {
+    const c = call(t);
+    c.session.abort = new AbortController();
+    vm.runInContext('submitToolBatch(session, [{name: "spotify_playback", arguments: "{}", call_id: "music"}])', c.app);
+    c.caption("Stop listening.", 100, 900);
+    c.tick(501);
     c.verifyClosed();
 });
 
@@ -87,9 +263,11 @@ test("stop listening silences an ongoing answer as soon as the user command is r
     assert.equal(c.speaker.muted, false);
     c.caption(" listening.", 1000, 1400);
     assert.equal(c.speaker.muted, true);
+    assert.deepEqual(c.tones, []);
     c.caption(" four, five", 1600, 1950, "output");
     c.tick(501);
     c.verifyClosed();
+    assert.deepEqual(c.tones, [{notes: [540, 340], micSending: false}]);
 });
 
 test("a qualifier restores the speaker and keeps the cloud call open", t => {
@@ -101,6 +279,7 @@ test("a qualifier restores the speaker and keeps the cloud call open", t => {
     assert.equal(c.speaker.muted, false);
     c.tick(550);
     assert.deepEqual(c.events, []);
+    assert.deepEqual(c.tones, []);
 });
 
 test("quotes, negation, music, assistant speech and a qualified partial stay in conversation", t => {
