@@ -209,10 +209,18 @@ function shareSpeakerChange(session) {
         event_id: "speaker-" + turn.id, content: context + " Use this turn’s profile lookup for personal facts."}));
 }
 
+function displaySpeakerMatch(session, turn) {
+    if (current !== session || session.speakerTurn !== turn || turn.tag === undefined || session.muted ||
+        session.phase === "ending" || (!turn.tag && !turn.hasInput && !turn.claimed)) return;
+    const hint = turn.reason === "too_short" ? "Say a few more words for voice recognition" : "Speaker unrecognized";
+    showSpeaker(turn.tag ? "Speaking · " + turn.name : hint);
+    shareSpeakerChange(session);
+}
+
 async function speakerEvent(session, data) {
     if (!session.speakerMatching || session.muted || !["connecting", "active"].includes(session.phase)) return;
     if (data.kind === "speaker-start") {
-        const turn = {id: data.turn, began: performance.now()};
+        const turn = {id: data.turn, began: performance.now() - (data.onsetMs || 0)};
         turn.ready = new Promise(resolve => { turn.resolve = resolve; });
         session.speakerTurn = turn;
         showSpeaker(null);
@@ -223,21 +231,23 @@ async function speakerEvent(session, data) {
     if (data.kind === "speaker-end") {
         turn.ended = performance.now();
     } else if (data.kind === "speaker-clip") {
+        if (turn.tag) return;
+        const final = data.final !== false;
         try {
             const response = await fetch("/api/speakers/match/" + turn.id, {method: "POST",
                 headers: {"Content-Type": "application/octet-stream", "X-Voice-Session": session.key},
                 body: data.pcm, signal: session.abort.signal});
             if (!response.ok) return;
-            const {name, role} = await response.json();
+            const {name, role, reason} = await response.json();
+            if (turn.tag || (!role && !final)) return;
             turn.tag = {owner: "A", partner: "B", child: "C"}[role] ?? null;
-            if (current === session && session.speakerTurn === turn && !session.muted && session.phase !== "ending") {
-                showSpeaker(name ? "Speaking · " + name : "Speaker unrecognized");
-                shareSpeakerChange(session);
-            }
+            turn.name = name;
+            turn.reason = reason;
+            displaySpeakerMatch(session, turn);
         } catch {
             // An unavailable match leaves this turn unidentified.
         } finally {
-            turn.resolve();
+            if (final || turn.tag) turn.resolve();
         }
     }
 }
@@ -399,6 +409,7 @@ function handleEvent(session, message) {
                     (turn.ended == null || performance.now() - turn.ended < 2500)) {
                     session.delegationTurns.set(event.delegation.id, turn);
                     turn.claimed = true;
+                    displaySpeakerMatch(session, turn);
                 }
                 clearTimeout(session.answerTimer);
                 session.waitingForAnswer = {delegation: event.delegation.id};
@@ -416,6 +427,10 @@ function handleEvent(session, message) {
             }
             const group = addCaption(session, event, isUser ? "user" : "assistant");
             if (isUser) {
+                if (session.speakerTurn && group) {
+                    session.speakerTurn.hasInput = true;
+                    displaySpeakerMatch(session, session.speakerTurn);
+                }
                 anticipateLookup(session, group);
                 checkStandbyCommand(session, group);
             }
@@ -454,9 +469,9 @@ function chime(context, kind = "wake") {
     note.frequency.setValueAtTime(standby ? 540 : 660, now);
     if (standby) note.frequency.exponentialRampToValueAtTime(340, now + 0.11);
     volume.gain.setValueAtTime(0, now);
-    volume.gain.linearRampToValueAtTime(0.15, now + 0.01);
-    if (standby) volume.gain.setValueAtTime(0.12, now + 0.08);
-    volume.gain.exponentialRampToValueAtTime(0.0001, now + duration - 0.005);
+    volume.gain.linearRampToValueAtTime(0.60, now + 0.01);
+    if (standby) volume.gain.setValueAtTime(0.48, now + 0.08);
+    volume.gain.exponentialRampToValueAtTime(0.0004, now + duration - 0.005);
     note.connect(volume).connect(context.destination);
     note.onended = () => { note.disconnect(); volume.disconnect(); };
     note.start(now);

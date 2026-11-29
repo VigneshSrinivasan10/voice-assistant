@@ -22,6 +22,10 @@ SAMPLE_BYTES = SAMPLE_RATE * 2 * 5
 SAMPLE_COUNT = 3
 
 
+class TooLittleSpeech(ValueError):
+    pass
+
+
 def household_profile():
     try:
         profile = json.loads(Path(".voice-profile.json").read_text(encoding="utf-8"))
@@ -62,7 +66,7 @@ def embedding(pcm, *, enrolling=False):
         if vad.is_speech(frame, SAMPLE_RATE) and np.abs(np.frombuffer(frame, dtype="<i2").astype(np.int32)).max() > 110:
             voiced.append(offset)
     if len(voiced) < (55 if enrolling else 24):
-        raise ValueError("Too little speech. Speak a full sentence near the microphone.")
+        raise TooLittleSpeech("Too little speech. Speak a full sentence near the microphone.")
     start = max(0, voiced[0] - FRAME_BYTES * 3)
     samples = np.frombuffer(pcm[start:voiced[-1] + FRAME_BYTES * 4], dtype="<i2").astype(np.float32)
     if np.mean(np.abs(samples) >= 32760) > 0.05:
@@ -150,10 +154,17 @@ class Voiceprints:
                 self.save(prints)
 
     def match(self, pcm):
+        return self.match_result(pcm)[0]
+
+    def match_result(self, pcm):
         prints = self.read()
         if not prints:
-            return None
+            return None, "no_profiles"
         try:
-            return nearest(embedding(pcm), prints)
+            voice = embedding(pcm)
+        except TooLittleSpeech:
+            return None, "too_short"
         except ValueError:
-            return None
+            return None, "poor_audio"
+        role = nearest(voice, prints)
+        return role, None if role else "no_match"

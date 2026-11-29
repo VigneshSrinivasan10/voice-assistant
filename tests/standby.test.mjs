@@ -73,6 +73,7 @@ function call(t) {
     const events = [];
     const messages = [];
     const tones = [];
+    const envelopes = [];
     const gate = [];
     const outgoing = {enabled: true};
     const session = {
@@ -91,8 +92,12 @@ function call(t) {
                 return {frequency: {setValueAtTime: v => notes.push(v), exponentialRampToValueAtTime: v => notes.push(v)},
                     connect: node => node, start: () => tones.push({notes, micSending: outgoing.enabled}), stop() {}};
             },
-            createGain: () => ({gain: {setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {}},
-                connect() {}}),
+            createGain: () => {
+                const levels = [];
+                envelopes.push(levels);
+                return {gain: {setValueAtTime: v => levels.push(v), linearRampToValueAtTime: v => levels.push(v),
+                    exponentialRampToValueAtTime: v => levels.push(v)}, connect() {}};
+            },
         },
     };
     let now = 0;
@@ -114,9 +119,41 @@ function call(t) {
         assert.equal(document.getElementById("speaker").muted, true);
         assert.equal(session.returnToStandby, true);
     };
-    return {app, session, caption, events, messages, receive, tones, speaker: document.getElementById("speaker"),
+    return {app, session, caption, events, messages, receive, tones, envelopes, speaker: document.getElementById("speaker"),
         tick: ms => { now += ms; t.mock.timers.tick(ms); }, verifyClosed};
 }
+
+test("wake and standby tones use the louder envelope and keep distinct notes", t => {
+    const c = call(t);
+    vm.runInContext('chime(session.context); chime(session.context, "standby");', c.app);
+    assert.deepEqual(c.envelopes, [[0, 0.6, 0.0004], [0, 0.6, 0.48, 0.0004]]);
+    assert.deepEqual(c.tones.map(tone => tone.notes), [[660], [540, 340]]);
+});
+
+test("an early speaker miss waits for more speech and ambient audio never labels a speaker unknown", async t => {
+    const c = call(t);
+    Object.assign(c.session, {speakerMatching: true, key: "local-session", abort: new AbortController()});
+    let reply = {role: null, name: null, reason: "no_match"};
+    c.app.fetch = async () => ({ok: true, json: async () => reply});
+    const sample = (kind, turn, final) => {
+        c.app.sample = {kind: "speaker-" + kind, turn, pcm: new ArrayBuffer(640), final};
+        return vm.runInContext("speakerEvent(session, sample)", c.app);
+    };
+    const label = c.app.document.getElementById("current-speaker");
+    await sample("start", 1); await sample("clip", 1, true);
+    assert.equal(label.hidden, true);
+    await sample("start", 2); c.caption("What is my name?", 0, 640); await sample("clip", 2, false);
+    assert.equal(label.hidden, true);
+    reply = {role: "owner", name: "Example Owner"};
+    await sample("clip", 2, true);
+    assert.equal(label.textContent, "Speaking · Example Owner");
+    assert.equal(label.hidden, false);
+    reply = {role: null, name: null, reason: "too_short"};
+    await sample("start", 3); await sample("clip", 3, true);
+    assert.equal(label.hidden, true);
+    c.caption("Me?", 2400, 2650);
+    assert.equal(label.textContent, "Say a few more words for voice recognition");
+});
 
 test("delegation cancels the automatic acknowledgement exactly once without sending speech", t => {
     const c = call(t);

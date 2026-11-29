@@ -11,12 +11,13 @@ function processor() {
     vm.runInNewContext(readFileSync(new URL("../voice_assistant/static/wake-audio.js", import.meta.url), "utf8"), context);
     const node = new Worklet();
     const mode = (name, extra = {}) => node.port.onmessage({data: {mode: name, ...extra}});
-    const feed = (value, length = 128) => {
-        const output = new Float32Array(length);
-        node.process([[new Float32Array(length).fill(value)]], [[output]]);
+    const samples = input => {
+        const output = new Float32Array(input.length);
+        node.process([[input]], [[output]]);
         return output;
     };
-    return {messages, mode, feed, node};
+    const feed = (value, length = 128) => samples(new Float32Array(length).fill(value));
+    return {messages, mode, feed, samples, node};
 }
 
 test("standby emits only 20 ms of local PCM at a time and has silent outbound audio", () => {
@@ -64,14 +65,37 @@ test("speaker clips follow the outbound request and turn changes only after wake
     mode("play", {speakers: true});
     feed(.2, 16000);
     feed(0, 12000);
-    feed(.4, 70000); // One bounded clip for a long utterance.
+    feed(.4, 100000);
     feed(0, 12000);
     const clips = messages.filter(m => m.kind === "speaker-clip");
-    assert.deepEqual(clips.map(m => m.turn), [1, 2]);
+    assert.deepEqual(clips.map(m => [m.turn, m.final]), [[1, true], [2, false], [2, true]]);
     assert.ok(new Int16Array(clips[0].pcm).every(x => x === Math.round(.2 * 32767)));
-    assert.equal(clips[1].pcm.byteLength, 3 * 16000 * 2);
+    assert.equal(clips[1].pcm.byteLength, 1.6 * 16000 * 2);
+    assert.equal(clips[2].pcm.byteLength, 5 * 16000 * 2);
     assert.deepEqual(messages.filter(m => m.kind === "speaker-end").map(m => m.turn), [1, 2]);
     mode("off");
     feed(.7, 16000);
     assert.equal(messages.at(-1).kind, "speaker-end");
+});
+
+test("the louder wake tone alone produces no speaker turn or match", () => {
+    const {messages, mode, feed, samples} = processor();
+    mode("arm"); mode("hold");
+    samples(Float32Array.from({length: 1440}, (_, i) => .6 * Math.sin(2 * Math.PI * 660 * i / 16000)));
+    mode("play", {speakers: true}); feed(0, 32000);
+    assert.deepEqual(messages, []);
+});
+
+test("backlogged requests preserve their real speaker boundaries and quiet first sounds", () => {
+    const {messages, mode, feed} = processor();
+    mode("arm"); mode("hold");
+    feed(.18, 12800); feed(0, 12800); feed(.003, 960); feed(.22, 12800); feed(0, 12800);
+    mode("play", {speakers: true});
+    for (let i = 0; i < 400; i++) feed(0);
+    const clips = messages.filter(m => m.kind === "speaker-clip");
+    assert.deepEqual(clips.map(m => m.turn), [1, 2]);
+    const second = new Int16Array(clips[1].pcm);
+    assert.ok(second.includes(Math.round(.003 * 32767)));
+    assert.ok(second.includes(Math.round(.22 * 32767)));
+    assert.ok(!second.includes(Math.round(.18 * 32767)));
 });

@@ -269,6 +269,10 @@ async def test_local_enrollment_and_per_turn_profile_lookup(client, tmp_path, mo
         assert answer["temperature_unit"] == "Celsius" and answer["home_neighborhood"] == "Example District"
         assert set(answer) == {"temperature_unit", "home_neighborhood", "speaker_clarification"}
     assert await lookup(first, "introduction", 3, ["user_age_years"], "Example Child") == {"user_age_years": 7}
+    for index, expected_role in [(4, None), (1, "owner"), (3, "owner")]:
+        matched = await client.post("/api/speakers/match/5", headers={**audio, **first}, content=bytes([index, 0]))
+        assert matched.json()["role"] == expected_role
+    assert await lookup(first, "longer-clip", 5, ["user_name"]) == {"user_name": "Example Owner"}
     assert (await client.delete("/api/speakers/partner", headers=origin)).status_code == 204
     assert "speaker_clarification" in await lookup(first, "forgotten", 1, ["user_name"])
     assert (await client.delete("/api/session", headers=first)).status_code == 204

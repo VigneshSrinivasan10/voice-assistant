@@ -3,20 +3,28 @@
 const RATE = 16000;
 const FRAME = 320;
 
-// Run only on the outbound audio after wake. Each pause opens a fresh opportunity
-// to identify the speaker, including when two people share a single live call.
+// Match locally after wake, using the original microphone samples and pauses.
 class SpeakerSampler {
     constructor(port) {
         this.port = port;
         this.turn = 0;
         this.frame = new Int16Array(FRAME);
-        this.clip = new Int16Array(3 * RATE);
+        this.lead = new Int16Array(10 * FRAME);
+        this.clip = new Int16Array(5 * RATE);
         this.reset();
     }
 
     reset() {
         this.count = this.energy = this.used = this.quiet = this.onset = 0;
-        this.talking = this.sent = false;
+        this.leadWrite = this.leadSize = 0;
+        this.talking = this.sentClip = this.sentFinal = false;
+    }
+
+    sendClip(length, final) {
+        const pcm = this.clip.slice(0, length).buffer;
+        this.port.postMessage({kind: "speaker-clip", turn: this.turn, pcm, final}, [pcm]);
+        this.sentClip = true;
+        this.sentFinal = final;
     }
 
     accept(samples) {
@@ -27,19 +35,30 @@ class SpeakerSampler {
             const loud = this.energy > FRAME * 0.006 ** 2;
             this.count = this.energy = 0;
             if (!this.talking) {
-                this.onset = loud ? this.onset + 1 : 0;
-                if (this.onset < 2) continue;
+                this.lead.set(this.frame, this.leadWrite);
+                this.leadWrite = (this.leadWrite + FRAME) % this.lead.length;
+                this.leadSize = Math.min(this.leadSize + FRAME, this.lead.length);
+                // A 90 ms wake tone alone must not become a speaker turn. Keep the
+                // lead-in so that waiting for speech doesn't cut off the first word.
+                this.onset = loud ? this.onset + 1 : Math.max(0, this.onset - 1);
+                if (this.onset < 7) continue;
                 this.talking = true;
-                this.port.postMessage({kind: "speaker-start", turn: ++this.turn});
-            }
-            this.quiet = loud ? 0 : this.quiet + 1;
-            if (!this.sent) {
+                const start = this.leadSize === this.lead.length ? this.leadWrite : 0;
+                this.clip.set(this.lead.subarray(start, this.leadSize));
+                this.clip.set(this.lead.subarray(0, start), this.leadSize - start);
+                this.used = this.leadSize;
+                this.port.postMessage({kind: "speaker-start", turn: ++this.turn, onsetMs: this.onset * 20});
+            } else if (!this.sentFinal) {
                 this.clip.set(this.frame, this.used);
                 this.used += FRAME;
+            }
+            this.quiet = loud ? 0 : this.quiet + 1;
+            if (!this.sentFinal) {
+                const length = this.used - this.quiet * FRAME;
                 if (this.used === this.clip.length || this.quiet === 20) {
-                    const pcm = this.clip.slice(0, this.used - this.quiet * FRAME).buffer;
-                    this.port.postMessage({kind: "speaker-clip", turn: this.turn, pcm}, [pcm]);
-                    this.sent = true;
+                    this.sendClip(length, true);
+                } else if (!this.sentClip && length >= RATE * 1.6) {
+                    this.sendClip(length, false);
                 }
             }
             if (this.quiet === 20) {
@@ -112,6 +131,7 @@ class WakeAudio extends AudioWorkletProcessor {
         if (this.mode === "replay") {
             // Preserve speech at its original pitch. Drain any connection backlog
             // during quiet gaps, keeping 200 ms of each pause for turn detection.
+            const firstSample = this.read;
             for (let n = 0; n < out.length; n++) {
                 const value = this.buffer[this.read++ % this.buffer.length];
                 if (Math.abs(value) > 0.012) this.quiet = 0;
@@ -123,7 +143,13 @@ class WakeAudio extends AudioWorkletProcessor {
                 }
                 out[n] = value;
             }
-            this.sampler?.accept(out);
+            if (this.sampler) {
+                const start = firstSample % this.buffer.length;
+                const count = this.read - firstSample;
+                const first = Math.min(count, this.buffer.length - start);
+                this.sampler.accept(this.buffer.subarray(start, start + first));
+                if (count > first) this.sampler.accept(this.buffer.subarray(0, count - first));
+            }
             if (this.read === this.written) {
                 this.mode = "live";
                 this.buffer = null;

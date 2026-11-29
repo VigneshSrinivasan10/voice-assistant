@@ -349,15 +349,19 @@ async def match_speaker(turn: int, request: Request, conv: Conversation = Depend
     if not conv.speaker_matching or not 0 < turn <= 2147483647:
         raise HTTPException(400, "Speaker matching is unavailable for this turn.")
     pcm = await read_pcm(request)
-    if turn not in conv.speakers_by_turn:
-        role = await asyncio.to_thread(request.app.state.voiceprints.match, pcm)
+    reason = None
+    if conv.speakers_by_turn.get(turn) is None:
+        role, reason = await asyncio.to_thread(request.app.state.voiceprints.match_result, pcm)
         if not conv.open:
             raise HTTPException(403, "The conversation has ended.")
-        conv.speakers_by_turn.setdefault(turn, role)
+        # A longer clip may resolve an early miss. Late results must preserve the
+        # first confident match for this turn, including during a household handoff.
+        if conv.speakers_by_turn.get(turn) is None:
+            conv.speakers_by_turn[turn] = role
         if len(conv.speakers_by_turn) > 32:
             del conv.speakers_by_turn[min(conv.speakers_by_turn)]
     role = conv.speakers_by_turn.get(turn)
-    return private_json({"role": role, "name": display_names().get(role)})
+    return private_json({"role": role, "name": display_names().get(role), "reason": None if role else reason})
 
 
 @app.post("/api/tool")
