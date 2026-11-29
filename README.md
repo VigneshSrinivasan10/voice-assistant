@@ -10,7 +10,7 @@ Have a full-duplex conversation with OpenAI GPT-Live in your browser. You can in
 
 During standby, 20 ms microphone packets travel over loopback to a detector that recognizes one phrase. Standby uses zero OpenAI requests or credits. The server grants one GPT-Live session per detection. The browser starts buffering audio for that call only after the local match. Keep the tab open and the computer awake for hands-free use.
 
-Say **“Stop listening”** to close the GPT-Live call and resume local wake listening. **“Go back to standby”**, **“Yoda, go to sleep”**, and the **Back to standby** button do the same. After five seconds of conversation inactivity the app returns to standby automatically. Say **“Hey Yoda”** to start a fresh call. Choose **Turn mic off** to release the microphone completely. The bundled model and its source credits are in the [wake model directory](voice_assistant/wake_model/README.md).
+Say **“Stop listening”** to close the GPT-Live call and resume local wake listening. **“Go back to standby”**, **“Yoda, go to sleep”**, and the **Back to standby** button do the same. After 10 seconds of conversation inactivity the app returns to standby automatically. Say **“Hey Yoda”** to start a fresh call. Choose **Turn mic off** to release the microphone completely. The bundled model and its source credits are in the [wake model directory](voice_assistant/wake_model/README.md).
 
 A new checkout uses [port 7860](http://127.0.0.1:7860). When a Spotify callback is already configured, the launcher uses its port so account linking works with the registered address. Set `PORT` to override it. All entry points bind to this device.
 
@@ -18,6 +18,7 @@ A new checkout uses [port 7860](http://127.0.0.1:7860). When a Spotify callback 
 
 - “Tell me about Osaka.” Then interrupt with “Actually, just the food.”
 - “Play Here Comes the Sun by the Beatles on Spotify.” Then “Pause the music” or “What’s playing?”
+- “Set Drummerbot to 15% volume” targets that speaker. “Turn the music down” lowers the active Spotify player by five percentage points.
 - “What time is it here?” or “How much memory am I using?”
 - “Will it rain tomorrow in Berlin?” The assistant can use OpenAI-hosted web search for current information.
 - “Help me reply to ‘Can we move the meeting?’” The assistant can draft a reply aloud. You handle delivery.

@@ -36,8 +36,12 @@ async def client(monkeypatch):
             assert body["transport"] == {"type": "webrtc", "sdp": SDP}
             assert "test-private-key" not in str(body)
             assert body["session"]["delegation"]["type"] == "responses"
-            assert body["session"]["idle_timeout_s"] == 5
-            assert "spotify_play" in [t.get("name") for t in body["session"]["delegation"]["responses"]["tools"]]
+            assert body["session"]["idle_timeout_s"] == 10
+            tools = {t.get("name"): t for t in body["session"]["delegation"]["responses"]["tools"]}
+            assert "spotify_play" in tools
+            volume = tools["spotify_volume"]
+            assert volume["strict"] and volume["parameters"]["additionalProperties"] is False
+            assert set(volume["parameters"]["required"]) == {"action", "percent", "device_name"}
             return httpx.Response(201, json={"session": {"id": "live_test"}, "transport": {"sdp": SDP}})
         async with httpx.AsyncClient(transport=httpx.MockTransport(create)) as upstream:
             app.state.http = upstream
@@ -53,7 +57,7 @@ async def start(client):
     response = await client.post("/api/session", content=SDP, headers=verified_offer())
     assert response.status_code == 201
     assert response.json()["sdp"] == SDP
-    assert response.json()["idle_timeout_s"] == 5
+    assert response.json()["idle_timeout_s"] == 10
     assert "test-private-key" not in response.text
     return {"Origin": ORIGIN, "X-Voice-Session": response.json()["session_key"]}
 
@@ -114,6 +118,24 @@ async def test_unlinked_spotify_allows_conversation(client):
     result = await client.post("/api/tool", json=call, headers=headers)
     assert "Connect Spotify" in result.json()["output"]
     assert (await client.post("/api/tool", json=call, headers={"Origin": ORIGIN})).status_code == 403
+
+
+async def test_repeated_spoken_volume_change_adjusts_named_player_once(client, tmp_path):
+    player = app.state.spotify = SpotifyService("test", "test", cache_path=tmp_path / "cache")
+    player.has_authorization = Mock(return_value=True)
+    player.sp = Mock(spec=["devices", "volume"])
+    player.sp.devices.return_value = {"devices": [
+        {"id": "laptop", "name": "Laptop", "is_active": True, "volume_percent": 70},
+        {"id": "speaker", "name": "Drummerbot", "supports_volume": True, "volume_percent": 24},
+    ]}
+    headers = await start(client)
+    args = {"action": "decrease", "percent": 3, "device_name": "Drummer Bot"}
+    call = {"name": "spotify_volume", "call_id": "softer", "arguments": json.dumps(args)}
+    results = await asyncio.gather(*(client.post("/api/tool", headers=headers, json=call) for _ in range(2)))
+    assert all(response.json()["output"] == "Set volume to 21% on Drummerbot." for response in results)
+    invalid = {**call, "call_id": "invalid", "arguments": json.dumps({**args, "percent": 101})}
+    assert "invalid" in (await client.post("/api/tool", headers=headers, json=invalid)).json()["output"]
+    player.sp.volume.assert_called_once_with(21, device_id="speaker")
 
 
 async def test_spotify_oauth_return(client):

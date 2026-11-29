@@ -24,6 +24,17 @@ class Playback(Arguments):
     action: Literal["resume", "pause", "next", "previous", "now_playing"]
 
 
+class Volume(Arguments):
+    action: Literal["get", "set", "increase", "decrease"]
+    percent: int | None = Field(ge=0, le=100, description=(
+        "Exact level for set, or percentage points for increase/decrease. "
+        "Use null for get or when the speaker gives no amount."
+    ))
+    device_name: str | None = Field(min_length=1, max_length=128, description=(
+        "Spotify Connect player named by the speaker. Use null for the active player."
+    ))
+
+
 class DeviceStatus(Arguments):
     metric: Literal["cpu", "memory", "disk", "battery", "system"]
 
@@ -31,6 +42,7 @@ class DeviceStatus(Arguments):
 FUNCTIONS = {
     "spotify_play": (Play, "Play a requested track or artist on Spotify. Include any artist specified with a track."),
     "spotify_playback": (Playback, "Read current playback, resume, pause, or skip on the user's Spotify player."),
+    "spotify_volume": (Volume, "Read or adjust the music volume on a named or active Spotify Connect player."),
     "local_time": (Arguments, "Read this device's current date, time and time zone."),
     "device_status": (DeviceStatus, "Read the requested CPU, memory, disk, battery or overall system status."),
 }
@@ -64,6 +76,8 @@ def run_tool(name: str, arguments: str, spotify: SpotifyService | None) -> str:
             if args.kind == "artist":
                 return spotify.search_and_play_artist(args.query)
             return spotify.play_track(args.query)
+        if isinstance(args, Volume):
+            return spotify.control_volume(args.action, args.percent, args.device_name)
         controls = {
             "resume": spotify.resume_playback, "pause": spotify.pause_playback,
             "next": spotify.next_track, "previous": spotify.previous_track,
@@ -76,6 +90,8 @@ def run_tool(name: str, arguments: str, spotify: SpotifyService | None) -> str:
         if exc.http_status == 401:
             return "Reconnect your Spotify account in the voice assistant."
         if exc.http_status == 403:
+            if isinstance(args, Volume):
+                return "Spotify denied volume access for this player. Use the player's volume control or check Premium access."
             return "Spotify denied this request. Check Premium access and the app's authorized users."
         if exc.http_status == 404:
             return "Open Spotify and select a playback device, then try again."
@@ -83,4 +99,6 @@ def run_tool(name: str, arguments: str, spotify: SpotifyService | None) -> str:
             return "Spotify is rate limiting requests. Wait a moment before asking again."
     except RequestException:
         pass
+    if isinstance(args, Volume):
+        return "Spotify didn't confirm the volume. Check the current volume before repeating a change."
     return "Spotify did not confirm the result. Check playback before repeating the request."

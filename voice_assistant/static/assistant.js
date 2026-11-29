@@ -388,7 +388,7 @@ async function connectLive(session, token) {
         if (!response.ok) throw new Error(result.detail || "OpenAI could not start the session.");
         if (current !== session) { releaseSession(result.session_key); return; }
         session.key = result.session_key;
-        session.idleTimeoutMs = (result.idle_timeout_s ?? 5) * 1000;
+        session.idleTimeoutMs = (result.idle_timeout_s ?? 10) * 1000;
         await peer.setRemoteDescription({type: "answer", sdp: result.sdp});
     } catch (error) {
         finish(session, "Couldn’t connect", error.message || "Check your network and enable listening again.");

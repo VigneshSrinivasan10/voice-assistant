@@ -13,6 +13,10 @@ from spotipy.oauth2 import SpotifyOAuth
 SCOPES = "user-modify-playback-state user-read-playback-state user-read-currently-playing"
 
 
+def _spoken_device_name(name):
+    return "".join(char for char in name.casefold() if char.isalnum())
+
+
 class SpotifyNotConnected(Exception):
     pass
 
@@ -60,6 +64,7 @@ class SpotifyService:
         self.sp = spotipy.Spotify(
             auth_manager=CachedUserToken(self.oauth), requests_timeout=6, retries=0, status_retries=0,
         )
+        self._volume_lock = Lock()
 
     def has_authorization(self):
         cached = self.oauth.cache_handler.get_cached_token() or {}
@@ -124,10 +129,51 @@ class SpotifyService:
         self.sp.previous_track()
         return "Playing previous track"
 
+    def _volume_device(self, device_name):
+        devices = self.sp.devices()["devices"]
+        if device_name is None:
+            matches = [device for device in devices if device.get("is_active")]
+            missing = "Choose a player in Spotify or tell me the speaker's name."
+        else:
+            key = _spoken_device_name(device_name)
+            matches = [device for device in devices if key and _spoken_device_name(device.get("name") or "") == key]
+            missing = f"Spotify can't see a player named {device_name}. Check its name in Spotify's device picker."
+        if not matches:
+            return None, missing
+        if len(matches) > 1:
+            return None, "Several Spotify players match. Select the one you want in Spotify, then ask for the active player."
+        return matches[0], None
+
+    def control_volume(self, action, percent=None, device_name=None):
+        if action == "set" and percent is None:
+            return "What volume percentage would you like?"
+        with self._volume_lock:
+            device, issue = self._volume_device(device_name)
+            if issue:
+                return issue
+            name = device.get("name") or "the Spotify player"
+            current = device.get("volume_percent")
+            if action == "get":
+                if current is None:
+                    return f"Spotify doesn't report the current volume on {name}."
+                return f"{name} is at {current}% volume."
+            if not device.get("id") or device.get("is_restricted") or device.get("supports_volume") is False:
+                return f"Spotify can't change the volume on {name}. Use that player's own volume control."
+            if action in ("increase", "decrease"):
+                if current is None:
+                    return f"Spotify doesn't report the current volume on {name}. What percentage should I set it to?"
+                step = 5 if percent is None else percent
+                percent = current + (step if action == "increase" else -step)
+            elif action != "set":
+                raise ValueError("Unknown Spotify volume action")
+            level = max(0, min(100, percent))
+            if level == current:
+                return f"{name} is already at {level}% volume."
+            self.sp.volume(level, device_id=device["id"])
+            return f"Set volume to {level}% on {name}."
+
     def set_volume(self, volume_percent):
-        level = max(0, min(100, volume_percent))
-        self.sp.volume(level)
-        return f"Set volume to {level}%"
+        return self.control_volume("set", volume_percent)
 
     def get_current_playback(self):
         playback = self.sp.current_playback()

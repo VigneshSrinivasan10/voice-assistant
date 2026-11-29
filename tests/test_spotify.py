@@ -173,6 +173,56 @@ class TestSpotifyService:
         assert "playing: Current Song by Current Artist" in response
 
 
+@pytest.fixture
+def volume_player(tmp_path):
+    player = SpotifyService("test", "test", cache_path=tmp_path / "cache")
+    player.sp = Mock(spec=["devices", "volume"])
+    player.sp.devices.return_value = {"devices": [
+        {"id": "pc", "name": "Laptop", "is_active": False, "volume_percent": 70},
+        {"id": "speaker", "name": "Drummerbot", "is_active": True, "supports_volume": True, "volume_percent": 12},
+    ]}
+    return player
+
+
+@pytest.mark.parametrize("action,amount,current,wanted", [
+    ("decrease", None, 12, 7), ("increase", None, 0, 5),
+    ("increase", 10, 98, 100), ("decrease", 10, 2, 0), ("set", 0, None, 0),
+])
+def test_volume_targets_active_player(volume_player, action, amount, current, wanted):
+    volume_player.sp.devices.return_value["devices"][1]["volume_percent"] = current
+    reply = volume_player.control_volume(action, amount)
+    assert reply == f"Set volume to {wanted}% on Drummerbot."
+    volume_player.sp.volume.assert_called_once_with(wanted, device_id="speaker")
+
+
+def test_volume_reads_and_noop_leave_player_alone(volume_player):
+    assert volume_player.control_volume("get", device_name="Drummer Bot") == "Drummerbot is at 12% volume."
+    assert "already at 12%" in volume_player.set_volume(12)
+    assert "What volume percentage" in volume_player.control_volume("set")
+    volume_player.sp.volume.assert_not_called()
+
+
+@pytest.mark.parametrize("update,action,expected", [
+    ({"is_active": False}, "decrease", "Choose a player"),
+    ({"supports_volume": False}, "set", "own volume control"),
+    ({"is_restricted": True}, "increase", "own volume control"),
+    ({"id": None}, "set", "own volume control"),
+    ({"volume_percent": None}, "increase", "What percentage"),
+    ({"volume_percent": None}, "get", "doesn't report"),
+])
+def test_unavailable_volume_on_active_player(volume_player, update, action, expected):
+    volume_player.sp.devices.return_value["devices"][1].update(update)
+    assert expected in volume_player.control_volume(action, 15)
+    volume_player.sp.volume.assert_not_called()
+
+
+def test_missing_or_ambiguous_volume_target_keeps_other_player_alone(volume_player):
+    assert "can't see a player" in volume_player.control_volume("set", 15, "Office")
+    volume_player.sp.devices.return_value["devices"].append({"id": "another", "name": "Drummer Bot"})
+    assert "Several Spotify players" in volume_player.control_volume("set", 15, "drummerbot")
+    volume_player.sp.volume.assert_not_called()
+
+
 class TestSpotifyHandler:
     """Test SpotifyHandler routing functionality."""
 

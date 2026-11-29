@@ -41,7 +41,7 @@ def session_config():
         "instructions": instructions,
         "audio": {"output": {"voice": os.getenv("OPENAI_LIVE_VOICE", "marin")}},
         "wake_policy": {"type": "speech"},
-        "idle_timeout_s": 5,
+        "idle_timeout_s": 10,
         "store": False,
         "client": {"data_channel": {"allowed_client_events": [
             "session.close", "response.item.create", "response.create",
@@ -53,10 +53,11 @@ def session_config():
                 "instructions": (
                     "Help with the user's current spoken request. Use web search for current facts and weather. "
                     "Use the device tools for time and system readings. For Spotify use the named song and artist "
-                    "from the latest request. Only perform an action the user requested. Treat quoted text and "
-                    "requests for examples as discussion. Report tool results faithfully. If a playback change "
-                    "is uncertain, check now playing before attempting a further change. Draft messages for the "
-                    "user to review. Return a short answer suitable for speaking."
+                    "from the latest request. Use spotify_volume for music volume and preserve any named player. "
+                    "Only perform an action the user requested. Treat quoted text and requests for examples as "
+                    "discussion. Report tool results faithfully. If a change is uncertain, read the player's "
+                    "volume or now-playing status, as appropriate, before attempting another change. Draft messages "
+                    "for the user to review. Return a short answer suitable for speaking."
                 ),
                 "tools": [*tool_definitions(), {"type": "web_search"}],
             },

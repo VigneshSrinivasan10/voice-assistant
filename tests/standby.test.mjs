@@ -21,7 +21,7 @@ function call(t) {
     const gate = [];
     const outgoing = {enabled: true};
     const session = {
-        phase: "active", idleTimeoutMs: 5000, groups: [], seen: new Set(), batches: new Map(),
+        phase: "active", idleTimeoutMs: 10000, groups: [], seen: new Set(), batches: new Map(),
         events: {readyState: "open", send: msg => events.push(JSON.parse(msg).type)},
         gate: {port: {postMessage: msg => gate.push(msg.mode)}},
         output: {stream: {getAudioTracks: () => [outgoing]}},
@@ -45,11 +45,12 @@ function call(t) {
     return {caption, events, speaker: document.getElementById("speaker"), tick: ms => t.mock.timers.tick(ms), verifyClosed};
 }
 
-test("five seconds of inactivity closes cloud audio and requests local standby", t => {
+test("ten seconds of inactivity closes cloud audio and requests local standby", t => {
     const c = call(t);
-    c.tick(4000);
-    c.caption("I am still here.", 4000, 4200, "output");
-    c.tick(4999);
+    c.tick(6000);
+    assert.deepEqual(c.events, []);
+    c.caption("I am still here.", 6000, 6200, "output");
+    c.tick(9999);
     assert.deepEqual(c.events, []);
     c.tick(1);
     c.verifyClosed();
