@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import socket
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,9 +12,10 @@ import spotipy
 from spotipy.cache_handler import CacheFileHandler
 from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyOAuth
-from voice_assistant.features.spotify_output import OutputUnavailable, SPEAKER
 
 SCOPES = "user-modify-playback-state user-read-playback-state user-read-currently-playing"
+SPEAKER = "Drummerbot"
+PICKER_HELP = f"Open Spotify's Connect to a device picker and select {SPEAKER} (Google Cast)."
 logger = logging.getLogger(__name__)
 
 
@@ -23,15 +23,8 @@ def _spoken_device_name(name):
     return "".join(char for char in name.casefold() if char.isalnum())
 
 
-def _destination(device):
-    return SPEAKER if _spoken_device_name(device["name"]) == _spoken_device_name(SPEAKER) else f"{SPEAKER} over Bluetooth"
-
-
-def _local_player(devices):
-    host = socket.gethostname().casefold()
-    matches = [d for d in devices if (d.get("name") or "").casefold() == host
-               and (d.get("type") or "").casefold() == "computer" and d.get("id") and not d.get("is_restricted")]
-    return matches[0] if len(matches) == 1 else None
+def _is_speaker(name):
+    return _spoken_device_name(name or "") in {_spoken_device_name(SPEAKER), _spoken_device_name(SPEAKER + " Google Cast")}
 
 
 class SpotifyNotConnected(Exception):
@@ -72,7 +65,7 @@ class CachedUserToken:
 
 
 class SpotifyService:
-    def __init__(self, client_id=None, client_secret=None, redirect_uri=None, cache_path=None, *, bluetooth=None):
+    def __init__(self, client_id=None, client_secret=None, redirect_uri=None, cache_path=None, *, picker=None):
         self.client_id = client_id or os.getenv("SPOTIFY_CLIENT_ID")
         self.client_secret = client_secret or os.getenv("SPOTIFY_CLIENT_SECRET")
         if not self.client_id or not self.client_secret:
@@ -88,7 +81,8 @@ class SpotifyService:
             auth_manager=CachedUserToken(self.oauth), requests_timeout=6, retries=0, status_retries=0,
         )
         self._volume_lock = Lock()
-        self.bluetooth = bluetooth
+        self.picker = picker
+        self._picker_lock = Lock()
         self._device_path = Path(self.cache_path + ".device.json")
         self._device_lock = Lock()
 
@@ -150,8 +144,9 @@ class SpotifyService:
         track = self.search_track(query)
         if not track:
             return f"Spotify found no track matching {query}."
-        device, issue = self._start_on_speaker(device, lambda d: self.sp.start_playback(device_id=d["id"], uris=[track["uri"]]))
-        return issue or f"Now playing {track['name']} by {track['artist']} on {_destination(device)}."
+        device, issue = self._start_on_speaker(device, lambda d: self.sp.start_playback(device_id=d["id"], uris=[track["uri"]]),
+                                               expected_uri=track["uri"])
+        return issue or f"Now playing {track['name']} by {track['artist']} on {SPEAKER}."
 
     def search_and_play_artist(self, artist_name, device_name=None):
         device, issue = self._playback_device(device_name, connect=True)
@@ -161,15 +156,16 @@ class SpotifyService:
         if not artists:
             return f"Spotify found no artist matching {artist_name}."
         artist = artists[0]
-        device, issue = self._start_on_speaker(device, lambda d: self.sp.start_playback(device_id=d["id"], context_uri=artist["uri"]))
-        return issue or f"Playing music by {artist['name']} on {_destination(device)}."
+        device, issue = self._start_on_speaker(device, lambda d: self.sp.start_playback(device_id=d["id"], context_uri=artist["uri"]),
+                                               expected_uri=artist["uri"])
+        return issue or f"Playing music by {artist['name']} on {SPEAKER}."
 
     def transfer_playback(self, device_name=None, *, play=False):
         device, issue = self._playback_device(device_name, connect=True)
         if issue:
             return issue
         if device.get("is_active") and not play:
-            return f"Spotify is on {_destination(device)}."
+            return f"Spotify is on {SPEAKER}."
 
         def transfer(target):
             if not target.get("is_active"):
@@ -177,28 +173,70 @@ class SpotifyService:
             elif play:
                 self.sp.start_playback(device_id=target["id"])
 
-        device, issue = self._start_on_speaker(device, transfer)
+        device, issue = self._start_on_speaker(device, transfer, playing=play)
         if issue:
             return issue
-        return f"Playing Spotify on {_destination(device)}." if play else f"Switched Spotify to {_destination(device)}."
+        return f"Playing Spotify on {SPEAKER}." if play else f"Switched Spotify to {SPEAKER}."
 
-    def _start_on_speaker(self, device, start):
-        try:
-            start(device)
+    def _start_on_speaker(self, device, start, *, playing=True, expected_uri=None):
+        while True:
+            try:
+                start(device)
+                break
+            except SpotifyException as exc:
+                reason = f"{exc.reason or ''} {exc.msg}".casefold().replace("_", " ")
+                if exc.http_status != 404 or not ("device not found" in reason or "no active device" in reason):
+                    raise
+                if device.get("picker_selected"):
+                    return None, PICKER_HELP
+                device, issue = self._connect_via_picker()
+                if issue:
+                    return None, issue
+        device_id = device["id"]
+        confirmed, stalled = self._check_start(device_id, playing, expected_uri)
+        if stalled:
+            # A Cast session can report playing while the receiver is stuck buffering.
+            # Reload the same album/playlist item at its position without selecting a new track.
+            context = stalled.get("context") or {}
+            uri = stalled["item"]["uri"]
+            position = stalled["progress_ms"]
+            if context.get("type") in ("album", "playlist") and context.get("uri"):
+                self.sp.start_playback(device_id=device_id, context_uri=context["uri"], offset={"uri": uri}, position_ms=position)
+            else:
+                self.sp.start_playback(device_id=device_id, position_ms=position)
+            confirmed, _ = self._check_start(device_id, playing, expected_uri or uri)
+        if confirmed:
             return device, None
-        except SpotifyException as exc:
-            # Only an explicit device-not-found response proves playback never started.
-            reason = f"{exc.reason or ''} {exc.msg}".casefold().replace("_", " ")
-            missing_device = "device not found" in reason or "no active device" in reason
-            if (exc.http_status != 404 or not missing_device or not self.bluetooth
-                    or _spoken_device_name(device["name"]) != _spoken_device_name(SPEAKER)):
-                raise
-        # An offline Cast player can return 404 and come back with the same ID.
-        # Keep its saved identity and use Bluetooth for this request.
-        fallback, issue = self._bluetooth_device(self.sp.devices()["devices"], connect=True)
-        if not issue:
-            start(fallback)
-        return fallback, issue
+        return None, f"Spotify hasn't confirmed {'playback on' if playing else 'the switch to'} {SPEAKER} yet."
+
+    def _check_start(self, device_id, playing, expected_uri):
+        previous = None
+        repeats = 0
+        saw_playing = False
+        for attempt in range(7):
+            if attempt:
+                time.sleep(0.6)
+            state = self.sp.current_playback() or {}
+            on_target = (state.get("device") or {}).get("id") == device_id
+            if on_target and not playing:
+                return True, None
+            item = state.get("item") or {}
+            uri, position = item.get("uri"), state.get("progress_ms")
+            matches = expected_uri is None or expected_uri in (uri, (item.get("linked_from") or {}).get("uri"),
+                                                              (state.get("context") or {}).get("uri"))
+            running = state.get("is_playing")
+            if not (on_target and matches and uri and isinstance(position, int) and isinstance(running, bool)):
+                previous, repeats = None, 0
+                continue
+            if saw_playing and not running:
+                return False, None  # A later pause supersedes this request to play.
+            saw_playing = running
+            if running and previous and previous[2] and previous[0] == uri and position > previous[1]:
+                return True, None
+            sample = (uri, position, running)
+            repeats = repeats + 1 if previous == sample else 1
+            previous = sample
+        return False, state if repeats >= 4 else None
 
     def resume_playback(self, device_name=None):
         return self.transfer_playback(device_name, play=True)
@@ -222,70 +260,55 @@ class SpotifyService:
         return self._active_command(self.sp.previous_track, "Playing previous track", device_name)
 
     def _find_device(self, device_name, *, connect=False):
-        target = _spoken_device_name(SPEAKER)
-        if device_name is not None and _spoken_device_name(device_name) != target:
+        if device_name is not None and not _is_speaker(device_name):
             return None, f"This assistant plays Spotify on {SPEAKER}."
         devices = self.sp.devices()["devices"]
-        for attempt in range(2 if connect and self.bluetooth else 1):
-            if attempt:
-                time.sleep(0.35)
-                devices = self.sp.devices()["devices"]
-            matches = [d for d in devices if _spoken_device_name(d.get("name") or "") == target]
-            if len(matches) > 1:
-                self.forget_saved_device()
-                return None, f"Several Spotify players are named {SPEAKER}. Give them distinct names in Spotify."
-            if matches:
-                return self._listed_device(matches[0], devices, connect)
+        matches = [d for d in devices if _is_speaker(d.get("name"))]
+        if len(matches) > 1:
+            return None, f"Several Spotify players are named {SPEAKER}. Give them distinct names in Spotify."
+        if matches:
+            return self._listed_device(matches[0]), None
+
+        # An active Spotify Connect player can be absent from the devices list.
+        current = (self.sp.current_playback() or {}).get("device") or {}
+        listed_ids = {d.get("id") for d in devices}
+        if current.get("id") and current["id"] not in listed_ids and _is_speaker(current.get("name")):
+            return self._listed_device({**current, "is_active": True}), None
         saved_id = self._saved_device_id()
-        if self.bluetooth or saved_id:
-            # A Connect session can still be reachable while missing from the device picker.
-            current = (self.sp.current_playback() or {}).get("device") or {}
-            listed_ids = {d.get("id") for d in devices}
-            if (current.get("id") and current["id"] not in listed_ids
-                    and _spoken_device_name(current.get("name") or "") == target):
-                return self._listed_device({**current, "is_active": True}, devices, connect)
-            if saved_id:
-                if current.get("id") == saved_id or saved_id in listed_ids:
-                    # Spotify now associates this ID with a differently named player.
-                    self.forget_saved_device(expected_id=saved_id)
-                elif connect:
-                    return {"id": saved_id, "name": SPEAKER, "is_active": False}, None
-        return self._bluetooth_device(devices, connect=connect)
+        if saved_id:
+            if current.get("id") == saved_id or saved_id in listed_ids:
+                self.forget_saved_device(expected_id=saved_id)
+            elif connect:
+                return {"id": saved_id, "name": SPEAKER, "is_active": False}, None
+        if connect:
+            return self._connect_via_picker()
+        return None, PICKER_HELP
 
-    def _listed_device(self, speaker, devices, connect):
-        if not speaker.get("id") or speaker.get("is_restricted"):
-            self.forget_saved_device()
-            if connect and self.bluetooth:
-                return self._bluetooth_device(devices, connect=True)
-            return speaker, None
-        self._remember_device(speaker["id"])
-        if not connect and not speaker.get("is_active") and self.bluetooth:
-            local = _local_player(devices)
-            if local and local.get("is_active"):
-                try:
-                    self.bluetooth.prepare(connect=False)
-                    return local, None
-                except OutputUnavailable:
-                    pass
-        return speaker, None
+    def _listed_device(self, device):
+        if device.get("id") and not device.get("is_restricted"):
+            self._remember_device(device["id"])
+        return device
 
-    def _bluetooth_device(self, devices, *, connect):
-        if self.bluetooth is None:
-            return None, f"Spotify can't see {SPEAKER}."
-        try:
-            self.bluetooth.prepare(connect=connect)
-        except OutputUnavailable as exc:
-            return None, str(exc)
-        # The native Spotify desktop client is a valid transport only after its
-        # own audio stream has been verified all the way to the Bluetooth speaker.
-        for attempt in range(3 if connect else 1):
-            if attempt:
-                time.sleep(0.4)
-                devices = self.sp.devices()["devices"]
-            local = _local_player(devices)
-            if local:
-                return local, None
-        return None, f"Open this account in the Spotify desktop app so I can play it on {SPEAKER}."
+    def _connect_via_picker(self):
+        with self._picker_lock:
+            if self.picker is None or not self.picker(SPEAKER):
+                return None, PICKER_HELP
+            selected = None
+            for attempt in range(12):
+                if attempt:
+                    time.sleep(0.4)
+                device, issue = self._find_device(None)
+                if device is not None and device.get("id") and not device.get("is_restricted"):
+                    selected = {**device, "picker_selected": True}
+                    if device.get("is_active"):
+                        return selected, None
+                else:
+                    selected = None
+                if issue and issue != PICKER_HELP:
+                    return None, issue
+            if selected:
+                return selected, None
+        return None, f"I selected {SPEAKER} in Spotify, but Spotify hasn't made the player available yet."
 
     def control_volume(self, action, percent=None, device_name=None):
         if action == "set" and percent is None:
@@ -342,4 +365,4 @@ class SpotifyService:
             return f"Nothing is currently playing on {SPEAKER}."
         state = "playing" if playback["is_playing"] else "paused"
         artist = f" by {playback['artist']}" if playback["artist"] else ""
-        return f"{playback['name']}{artist} is {state} on {_destination(device)}."
+        return f"{playback['name']}{artist} is {state} on {SPEAKER}."

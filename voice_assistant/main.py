@@ -21,9 +21,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from voice_assistant.features.spotify import SpotifyService
-from voice_assistant.features.spotify_output import BluetoothSpotifyOutput
+from voice_assistant.features.spotify_picker import select_cast_device
 from voice_assistant.live_tools import run_tool, tool_definitions
-from voice_assistant.speakers import Role, SAMPLE_BYTES, SAMPLE_COUNT, Voiceprints, display_names
+from voice_assistant.speakers import Role, SAMPLE_BYTES, SAMPLE_COUNT, Voiceprints, display_names, household_profile
 from voice_assistant.wake import WakeDetector, WakeGrants, FRAME_BYTES
 
 load_dotenv(Path.cwd() / ".env", interpolate=False)
@@ -33,14 +33,28 @@ SESSION_TTL = 24 * 60 * 60
 logger = logging.getLogger(__name__)
 
 
+def speaking_preferences():
+    profile = household_profile() or {}
+    rules = []
+    clock = profile.get("clock_format")
+    if clock == "12h":
+        rules.append("Give times in 12-hour format with AM or PM.")
+    elif clock == "24h":
+        rules.append("Give times in 24-hour format.")
+    distance = profile.get("distance_unit")
+    if distance in ("kilometers", "miles"):
+        rules.append(f"Give distances in {distance}.")
+    if preferences := os.getenv("VOICE_PREFERENCES", "").strip():
+        rules.append(preferences)
+    return "\n\nPersonal speaking preferences\n" + "\n".join(rules) if rules else ""
+
+
 def session_config():
     instructions = PACKAGE.joinpath("voice_instructions.md").read_text(encoding="utf-8")
-    preferences = os.getenv("VOICE_PREFERENCES", "").strip()
-    if preferences:
-        instructions += "\nPersonal speaking preferences\n" + preferences
+    preferences = speaking_preferences()
     return {
         "model": os.getenv("OPENAI_LIVE_MODEL", "gpt-live-1.1"),
-        "instructions": instructions,
+        "instructions": instructions + preferences,
         "audio": {"output": {"voice": os.getenv("OPENAI_LIVE_VOICE", "marin")}},
         "wake_policy": {"type": "speech"},
         "idle_timeout_s": 30,
@@ -56,15 +70,20 @@ def session_config():
                 "instructions": (
                     "Help with the user's current spoken request. Use web search for current facts and weather. "
                     "For questions about the user, call personal_profile with just the fields needed. "
-                    "For 'What's my name?' request user_name for this turn, even if an earlier speaker gave a name. "
+                    "When the answer uses a household name, request its name and matching name_pronunciation together. "
+                    "For 'What's my name?' use user_name and user_name_pronunciation for this turn. "
                     "If the result asks who is speaking, ask that question. Only pass spoken_name if the speaker "
                     "explicitly introduced themselves for this question or its clarification. Otherwise pass null. "
                     "For weather, look up "
-                    "temperature_unit and, if the location is unspecified, home before searching. "
-                    "Use an explicitly requested place or unit. Keep household details out of web searches. "
+                    "temperature_unit and, if the location is unspecified, home (the city) before searching. "
+                    "For 'near me', use home_neighborhood and home. Retrieve home_address only if the speaker asks "
+                    "for the street address or explicitly asks to use it. Limit location searches to the detail "
+                    "the request calls for. A place or unit the speaker specifies takes precedence. "
+                    "Keep names and other personal details out of web searches. "
                     "Use the device tools for time and system readings. For Spotify use the named song and artist "
                     "from the latest request. The assistant's fixed Spotify speaker is Drummerbot. For 'play Spotify' "
                     "or 'play music', call spotify_playback with action resume immediately. The tool connects the speaker. "
+                    "If they specifically ask to play a favorite, look up user_favorite_artists first. If empty, ask which artist. "
                     "For 'switch Spotify to Drummerbot' use transfer. For a track or artist use one spotify_play call. "
                     "Pass any explicitly named player separately in device_name, otherwise pass null. Use spotify_volume "
                     "for music volume. If the tool cannot reach the speaker, report its result. "
@@ -73,7 +92,7 @@ def session_config():
                     "or a necessary question. If a change is uncertain, read the player's "
                     "volume or now-playing status, as appropriate, before attempting another change. Draft messages "
                     "for the user to review. Return a short answer suitable for speaking."
-                ),
+                ) + preferences,
                 "tools": [*tool_definitions(), {"type": "web_search"}],
             },
         },
@@ -121,7 +140,7 @@ async def lifespan(app):
     app.state.wake_grants = WakeGrants()
     app.state.spotify = None
     if os.getenv("SPOTIFY_CLIENT_ID") and os.getenv("SPOTIFY_CLIENT_SECRET"):
-        app.state.spotify = SpotifyService(bluetooth=BluetoothSpotifyOutput())
+        app.state.spotify = SpotifyService(picker=select_cast_device)
     async with httpx.AsyncClient(timeout=httpx.Timeout(25, connect=8)) as client:
         app.state.http = client
         yield

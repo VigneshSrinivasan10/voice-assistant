@@ -57,9 +57,11 @@ class DeviceStatus(Arguments):
 
 class ProfileLookup(Arguments):
     fields: list[Literal[
-        "user_name", "user_age_years", "user_gender", "home", "temperature_unit",
-        "child_relationship", "child_name", "child_age_years",
-        "partner_relationship", "partner_name", "partner_age_years", "partner_gender",
+        "home", "home_neighborhood", "home_address", "temperature_unit", "distance_unit", "clock_format",
+        "user_name", "user_name_pronunciation", "user_age_years", "user_gender", "user_favorite_artists",
+        "child_relationship", "child_name", "child_name_pronunciation", "child_age_years", "child_favorite_artists",
+        "partner_relationship", "partner_name", "partner_name_pronunciation", "partner_age_years",
+        "partner_gender", "partner_favorite_artists",
     ]] = Field(min_length=1, description="Only the individual facts needed for the current request.")
     spoken_name: str | None = Field(max_length=100, description=(
         "A name the speaker explicitly gave for this question or its clarification. Otherwise null. "
@@ -80,7 +82,7 @@ FUNCTIONS = {
     "spotify_volume": (Volume, "Read or adjust Spotify music volume on Drummerbot."),
     "local_time": (Arguments, "Read this device's current date, time and time zone."),
     "device_status": (DeviceStatus, "Read the requested CPU, memory, disk, battery or overall system status."),
-    "personal_profile": (ProfileLookup, "Look up selected personal facts or weather preferences saved on this device."),
+    "personal_profile": (ProfileLookup, "Look up the requested household facts or preferences. Use user_ fields for the current speaker."),
 }
 
 
@@ -103,10 +105,12 @@ def profile_lookup(fields, role, spoken_name):
             role = matches[0]
     result = {}
     for field in fields:
-        if field in {"home", "temperature_unit"} or role == "owner":
+        if field in {"home", "home_neighborhood", "temperature_unit", "distance_unit", "clock_format"} or role == "owner":
             result[field] = profile.get(field)
         elif role is None:
             result["speaker_clarification"] = "Ask who is speaking before answering the personal part."
+        elif field == "home_address":
+            result[field] = profile.get(field)
         elif field.startswith("user_"):
             result[field] = profile.get(field.replace("user_", role + "_", 1))
         elif role == "partner" and field.startswith("partner_"):
@@ -127,7 +131,12 @@ def run_tool(name: str, arguments: str, spotify: SpotifyService | None, speaker_
         return "The tool arguments were invalid. Clarify the missing or incorrect detail."
 
     if name == "local_time":
-        return datetime.now().astimezone().strftime("%A, %B %d, %Y at %H:%M %Z")
+        now = datetime.now().astimezone()
+        if (household_profile() or {}).get("clock_format") == "12h":
+            clock = now.strftime("%I:%M %p").lstrip("0")
+        else:
+            clock = now.strftime("%H:%M")
+        return f"{now:%A, %B %d, %Y} at {clock} {now:%Z}"
     if isinstance(args, DeviceStatus):
         return SystemInfo().get_system_info(args.metric)
     if isinstance(args, ProfileLookup):

@@ -36,7 +36,7 @@ Enrollment and testing work entirely on this computer. The only saved biometric 
 
 ## Connect Spotify
 
-Select **Connect Spotify**, sign in, and approve playback access. The music output is Drummerbot, the Google Home. The assistant remembers its Wi-Fi player ID across restarts and tries Spotify Connect first on each play request. Bluetooth is the fallback through the signed-in Linux Spotify desktop app. Spotify requires Premium for playback control. With an existing app, its registered redirect URI must match `SPOTIFY_REDIRECT_URI` exactly. The server keeps the OAuth token in the repo’s private, ignored `.spotify_cache`. [Spotify setup](SPOTIFY_SETUP.md) · [Spotify playback requirements](https://developer.spotify.com/documentation/web-api/reference/start-a-users-playback)
+Select **Connect Spotify**, sign in, and approve playback access. Music plays on Drummerbot over Wi-Fi using Spotify Connect. The assistant remembers the player ID across restarts. When that ID expires or the speaker disappears from the API, Yoda selects **Drummerbot (Google Cast)** in the signed-in Linux Spotify desktop app and checks playback through Spotify. The desktop picker uses the system Python’s AT-SPI bindings. Spotify requires Premium for playback control. The registered redirect URI must match `SPOTIFY_REDIRECT_URI` exactly. The server keeps the OAuth token in the repo’s private, ignored `.spotify_cache`. [Spotify setup](SPOTIFY_SETUP.md) · [Spotify playback requirements](https://developer.spotify.com/documentation/web-api/reference/start-a-users-playback)
 
 ## Customize
 
@@ -49,7 +49,9 @@ Select **Connect Spotify**, sign in, and approve playback access. The music outp
 
 Restart the server after editing `.env`. Edit the [voice instructions](voice_assistant/voice_instructions.md) to change how the assistant handles pauses, backchannels, corrections, and spoken confirmations. The [tool contracts and executor](voice_assistant/live_tools.py) define the actions it can take.
 
-The optional `.voice-profile.json` in the repo root holds private personal details and weather preferences. Git ignores this file. During a conversation the assistant can retrieve individual fields, such as `home` and `temperature_unit` for a local forecast. OpenAI receives the fields returned by that lookup.
+The optional `.voice-profile.json` in the repo root holds household details. Git ignores this file. Set `clock_format` to `12h` or `24h` and `distance_unit` to `kilometers` or `miles`. Each new call sends those formatting choices and `VOICE_PREFERENCES` to OpenAI. `VOICE_PREFERENCES` can specify a default language, when to switch languages, and how much detail to give.
+
+Yoda looks up personal details as needed. Weather uses `home` (the city) and `temperature_unit`. Nearby searches use `home_neighborhood` and the city. The full `home_address` is for requests that explicitly ask for it or ask to use it. Each person can have a `name_pronunciation` hint and a `favorite_artists` list, prefixed with `user_`, `partner_`, or `child_`. OpenAI receives the individual fields requested during the call.
 
 GPT-Live maintains context within each call. A new call starts fresh. Captions stay in the current tab until you start another call or reload the page. The app does not save recordings or transcripts to disk. GPT-Live sessions use duration-based API billing, and delegated reasoning and hosted tools can incur additional charges. [GPT-Live sessions](https://developers.openai.com/api/docs/guides/live-conversations) · [GPT-Live billing](https://developers.openai.com/api/docs/guides/live)
 

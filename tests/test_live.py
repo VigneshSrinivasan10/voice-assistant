@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import anyio
@@ -80,6 +81,22 @@ async def test_config_and_session(client, monkeypatch):
     assert (await client.post("/api/tool", headers=headers, json=call)).status_code == 403
 
 
+@pytest.mark.parametrize("clock_format,hour,expected", [
+    ("12h", 0, "12:05 AM"), ("12h", 9, "9:05 AM"), ("12h", 12, "12:05 PM"),
+    ("12h", 15, "3:05 PM"), ("24h", 15, "15:05"), (None, 15, "15:05"),
+])
+async def test_time_uses_household_clock(client, tmp_path, monkeypatch, clock_format, hour, expected):
+    monkeypatch.chdir(tmp_path)
+    if clock_format:
+        (tmp_path / ".voice-profile.json").write_text(json.dumps({"clock_format": clock_format}))
+    clock = Mock()
+    clock.now.return_value.astimezone.return_value = datetime(2025, 1, 1, hour, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr("voice_assistant.live_tools.datetime", clock)
+    call = {"name": "local_time", "arguments": "{}", "call_id": "time"}
+    result = (await client.post("/api/tool", headers=await start(client), json=call)).json()
+    assert result["output"].endswith(f" at {expected} UTC")
+
+
 async def test_session_guards(client, monkeypatch):
     wrong = {**OFFER, "Origin": "https://unrelated.example"}
     assert (await client.post("/api/session", content=SDP, headers=wrong)).status_code == 403
@@ -127,22 +144,24 @@ async def test_unlinked_spotify_allows_conversation(client):
 
 
 @pytest.mark.parametrize("action,play", [("resume", True), ("transfer", False)])
-async def test_drummerbot_connect_precedes_bluetooth_and_repeated_requests_act_once(client, tmp_path, action, play):
-    bluetooth = Mock()
-    player = app.state.spotify = SpotifyService("test", "test", cache_path=tmp_path / "cache", bluetooth=bluetooth)
+async def test_drummerbot_direct_connect_and_repeated_requests_act_once(client, tmp_path, action, play):
+    picker = Mock()
+    player = app.state.spotify = SpotifyService("test", "test", cache_path=tmp_path / "cache", picker=picker)
     player.has_authorization = Mock(return_value=True)
     player.sp = Mock()
     player.sp.devices.return_value = {"devices": [
         {"id": "pc", "name": "Laptop", "is_active": True},
         {"id": "home", "name": "Drummerbot", "is_active": False},
     ]}
+    player.sp.current_playback.side_effect = [{"device": {"id": "home"}, "is_playing": play,
+                                              "item": {"uri": "spotify:track:example"}, "progress_ms": ms} for ms in (0, 650)]
     headers = await start(client)
     call = {"name": "spotify_playback", "call_id": action, "arguments": json.dumps({"action": action, "device_name": None})}
     responses = await asyncio.gather(*(client.post("/api/tool", headers=headers, json=call) for _ in range(2)))
     assert all("Drummerbot" in r.json()["output"] for r in responses)
     player.sp.transfer_playback.assert_called_once_with("home", force_play=play)
     player.sp.start_playback.assert_not_called()
-    bluetooth.prepare.assert_not_called()
+    picker.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["track", "artist"])
@@ -151,6 +170,9 @@ async def test_music_and_destination_travel_in_one_play_request(client, tmp_path
     player.has_authorization = Mock(return_value=True)
     player.sp = Mock()
     player.sp.devices.return_value = {"devices": [{"id": "home", "name": "Drummerbot"}]}
+    player.sp.current_playback.side_effect = [{"device": {"id": "home"}, "is_playing": True, "progress_ms": ms,
+                                              "item": {"uri": "uri" if kind == "track" else "spotify:track:example"},
+                                              "context": {"uri": "uri"}} for ms in (0, 650)]
     item = {"name": "Song", "artists": [{"name": "Artist"}], "id": "id", "album": {"name": "Album"}, "uri": "uri"}
     player.sp.search.return_value = {kind + "s": {"items": [item]}}
     call = {"name": "spotify_play", "call_id": kind, "arguments": json.dumps({"kind": kind, "query": "Song by Artist", "device_name": "Drummer Bot"})}
@@ -163,13 +185,20 @@ async def test_music_and_destination_travel_in_one_play_request(client, tmp_path
 
 async def test_profile_discloses_only_requested_fields(client, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VOICE_PREFERENCES", "Use German when the speaker does.")
     path = tmp_path / ".voice-profile.json"
     path.write_text(json.dumps({
-        "home": "Example Town", "temperature_unit": "Fahrenheit", "child_name": "Example Child",
+        "home": "Example Town", "home_neighborhood": "Example District", "home_address": "9 Example Lane",
+        "temperature_unit": "Fahrenheit", "clock_format": "12h", "distance_unit": "kilometers",
+        "child_name": "Rhea", "child_name_pronunciation": "REE-uh", "user_favorite_artists": ["Example Band"],
     }), encoding="utf-8")
     headers = await start(client)
-    assert "Example Child" not in json.dumps(session_config())
-    assert "Example Town" not in (await client.get("/status")).text
+    config = session_config()
+    for prompt in (config["instructions"], config["delegation"]["responses"]["instructions"]):
+        assert all(rule in prompt for rule in ["12-hour", "AM or PM", "kilometers", "Use German when the speaker does."])
+    public_status = (await client.get("/status")).text
+    for fact in ("Example Town", "Example District", "9 Example Lane", "Rhea", "REE-uh", "Example Band"):
+        assert fact not in json.dumps(config) and fact not in public_status
 
     async def lookup(call_id, fields):
         call = {"name": "personal_profile", "call_id": call_id, "arguments": json.dumps({"fields": fields})}
@@ -178,7 +207,13 @@ async def test_profile_discloses_only_requested_fields(client, tmp_path, monkeyp
     assert json.loads(await lookup("forecast", ["home", "temperature_unit"])) == {
         "home": "Example Town", "temperature_unit": "Fahrenheit",
     }
-    assert json.loads(await lookup("family", ["child_name"])) == {"child_name": "Example Child"}
+    assert json.loads(await lookup("nearby", ["home_neighborhood", "home"])) == {
+        "home_neighborhood": "Example District", "home": "Example Town",
+    }
+    assert json.loads(await lookup("address", ["home_address"])) == {"home_address": "9 Example Lane"}
+    assert json.loads(await lookup("family", ["child_name", "child_name_pronunciation"])) == {
+        "child_name": "Rhea", "child_name_pronunciation": "REE-uh",
+    }
     assert "invalid" in await lookup("all", ["*"])
     path.unlink()
     assert "unavailable" in await lookup("missing", ["user_name"])
@@ -190,7 +225,9 @@ async def test_local_enrollment_and_per_turn_profile_lookup(client, tmp_path, mo
 
     monkeypatch.chdir(tmp_path)
     facts = {"user_name": "Example Owner", "partner_name": "Example Partner", "child_name": "Example Child",
-             "child_age_years": 7, "home": "Example Town", "temperature_unit": "Celsius"}
+             "child_age_years": 7, "child_name_pronunciation": "KYE", "partner_favorite_artists": ["Example Band"],
+             "child_favorite_artists": [], "home": "Example Town", "home_neighborhood": "Example District",
+             "home_address": "9 Example Lane", "temperature_unit": "Celsius"}
     (tmp_path / ".voice-profile.json").write_text(json.dumps(facts))
     vectors = np.eye(256, dtype=np.float32)
     monkeypatch.setattr(speakers, "embedding", lambda pcm, **kwargs: vectors[pcm[0]])
@@ -222,9 +259,15 @@ async def test_local_enrollment_and_per_turn_profile_lookup(client, tmp_path, mo
     assert await lookup(first, "child", 2, ["user_name", "user_age_years"]) == {"user_name": "Example Child", "user_age_years": 7}
     assert await lookup(first, "partner", 1, ["user_name", "partner_name"]) == {"user_name": "Example Partner", "partner_name": "Example Owner"}
     assert await lookup(first, "owner", 4, ["user_name"]) == {"user_name": "Example Owner"}
+    assert await lookup(first, "child-pronunciation", 2, ["user_name_pronunciation", "user_favorite_artists"]) == {
+        "user_name_pronunciation": "KYE", "user_favorite_artists": [],
+    }
+    assert await lookup(first, "partner-music", 1, ["user_favorite_artists"]) == {"user_favorite_artists": ["Example Band"]}
     for headers, turn in [(first, 3), (first, None), (second, 2)]:
-        answer = await lookup(headers, "unknown-" + str(turn), turn, ["user_name", "temperature_unit"])
-        assert answer["temperature_unit"] == "Celsius" and "speaker_clarification" in answer and "user_name" not in answer
+        answer = await lookup(headers, "unknown-" + str(turn), turn,
+                              ["user_name", "user_favorite_artists", "home_address", "temperature_unit", "home_neighborhood"])
+        assert answer["temperature_unit"] == "Celsius" and answer["home_neighborhood"] == "Example District"
+        assert set(answer) == {"temperature_unit", "home_neighborhood", "speaker_clarification"}
     assert await lookup(first, "introduction", 3, ["user_age_years"], "Example Child") == {"user_age_years": 7}
     assert (await client.delete("/api/speakers/partner", headers=origin)).status_code == 204
     assert "speaker_clarification" in await lookup(first, "forgotten", 1, ["user_name"])
