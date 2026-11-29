@@ -38,10 +38,3 @@ dev = ["pytest>=8"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-
-[tool.poe.tasks]
-install = "uv sync"
-run = "uv run assistant"
-start = "uv run assistant"
-smart-run = "uv run assistant"
-test-all = "uv run pytest"

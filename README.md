@@ -55,4 +55,4 @@ GPT-Live maintains context within each call. A new call starts fresh. Captions s
 
 ## Development
 
-Run `uv run pytest -q` and `node --test tests/*.test.mjs` for the automated checks. Measure wake latency locally with `uv run python tools/benchmark_wake.py`. The [testing guide](TESTING_GUIDE.md) includes the Ryzen measurements and how to reproduce them. The earlier local-model experiments and reports are historical. The live assistant uses the [GPT-Live WebRTC protocol](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live).
+Run `uv run pytest -q` and `node --test tests/*.test.mjs` for the automated checks. Measure wake latency locally with `uv run python tools/benchmark_wake.py`. The [testing guide](TESTING_GUIDE.md) includes the Ryzen measurements and how to reproduce them. The live assistant uses the [GPT-Live WebRTC protocol](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live).

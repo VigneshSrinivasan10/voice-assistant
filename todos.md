@@ -1,4 +1,0 @@
-- Modify memory to include a few sentences about me rather than the last 10 conversations. 
-    - last 10 is taking too much compute 
-- Setup concurrency limit > 1
-- Write the blog post and an additional shorter version for posting on linkedin. 

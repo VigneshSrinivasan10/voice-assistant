@@ -1,12 +1,12 @@
-# Python cache files
+# Python and packaging
 __pycache__/
 *.py[cod]
-*$py.class
-
-# Distribution / packaging
+.pytest_cache/
 *.egg-info/
 build/
 dist/
+.venv/
+venv/
 
 # Environment files
 .env
@@ -22,38 +22,9 @@ dist/
 .spotify_cache.device.json
 .spotify_cache.*.tmp
 
-# Model files
+# Local model downloads, generated files and logs
 voice_assistant/models/
-
-# Output directories
-outputs/
-src/outputs/
-
-# Dependencies
-requirements.txt
-voice_assistant/data/
-voice_assistant/data/conversation_memory.json
-
-# Model files (too large for git)
-voice_assistant/models/*.gguf
 *.gguf
-
-# Virtual environment
-.venv/
-venv/
-
-# Data and logs
 data/
 logs/
 outputs/
-
-# Python
-__pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
-
-# Build
-build/
-dist/
-*.egg-info/

@@ -43,13 +43,11 @@ Run `node --test tests/*.test.mjs` to verify that standby output is silent, samp
 
 ## Returning to wake listening
 
-Two live GPT-Live calls in Chromium exercised the five-second setting using injected English speech. “Go back to standby” cut outgoing audio and sent `session.close` 501 ms after the last transcript update. In the inactivity case, the same close happened after 4.96 seconds. Both sessions confirmed `close_requested`, closed their WebRTC peers, and returned to local “Hey Yoda” detection. The idle probe used “Say okay”, which the input caption rendered as “Hey, okay”.
+Run `node --test tests/standby.test.mjs` to check that 30 seconds of inactivity closes the cloud session and re-arms local wake listening. The tests also cover a timer reset during conversation, a pending Spotify request, and an explicit “stop listening” during a reply. They exercise fragmented speech, duplicate captions, negation, quoted commands, and song titles.
 
-A third live session started reciting the alphabet. The injected command “Stop listening” interrupted the reply after “A. B.”, disabled outgoing audio and sent `session.close` 502 ms after the command caption. OpenAI confirmed closure and the app returned to local wake listening.
+In a live Chromium test, the injected command “Stop listening” interrupted an alphabet recitation after “A. B.”, disabled outgoing audio and sent `session.close` 502 ms after the command caption. OpenAI confirmed closure and the app returned to local wake listening.
 
 A local Chromium wake test measured the chime peak at 0.1457 of full scale, up from 0.0439 with the previous gain. That is a 10.4 dB increase in the rendered signal.
-
-The Node tests cover fragmented and duplicate speech, a command during an assistant reply, a follow-up in the same caption row, and the five-second timer resetting on activity. They also check negation, quoted commands, song titles, and assistant speech.
 
 ## Browser checks
 
